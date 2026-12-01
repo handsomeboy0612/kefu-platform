@@ -1,11 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Button, DatePicker, Input, InputNumber, Modal, Radio, RadioGroup, Select, Spin, Table, TabPane, Tabs, Toast } from '@douyinfe/semi-ui'
+import { Button, DatePicker, Input, InputNumber, Modal, Popconfirm, Radio, RadioGroup, Select, Spin, Table, TabPane, Tabs, TextArea, Toast } from '@douyinfe/semi-ui'
 import { IconSearch } from '@douyinfe/semi-icons'
 import { api } from '../../api'
 import { useAuth } from '../../auth'
 import { fmtTime } from '../../utils'
 
-interface GroupConfig { roomFilterMode: 'keyword' | 'manual'; roomKeyword: string; excludeKeywords: string[]; selectedRooms: string[]; gapMin: number }
+interface GroupConfig { roomFilterMode: 'keyword' | 'manual'; roomKeyword: string; excludeKeywords: string[]; selectedRooms: string[]; gapMin: number; resolvedRules: string[]; unresolvedRules: string[] }
 interface Run {
   id: number; trigger: string; triggeredBy: string; rangeBegin: number; rangeEnd: number; status: string
   startedAt: number; finishedAt: number; error: string | null
@@ -16,6 +16,7 @@ interface Status {
   config: GroupConfig
   progress: { phase: string; done: number; total: number } | null
   sessionTotal: number
+  ruleDefaults: { resolved: string[]; unresolved: string[] }
   lastMessageAt: number
   runs: Run[]
 }
@@ -174,6 +175,86 @@ const ConfigTab: React.FC<{ deptCode: string; config: GroupConfig; onSaved: () =
   )
 }
 
+const pad2 = (n: number): string => String(n).padStart(2, '0')
+const ymdOf = (d: Date): string => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+
+/** 是否解决的标准：AI 判断「已解决 / 未解决」按这里的条目来，一行一条，主管可以改 */
+const RulesTab: React.FC<{ deptCode: string; config: GroupConfig; defaults: { resolved: string[]; unresolved: string[] }; onSaved: () => void }> = ({ deptCode, config, defaults, onSaved }) => {
+  const toText = (xs: string[] | undefined, d: string[]): string => (xs && xs.length ? xs : d).join('\n')
+  const [res, setRes] = useState(toText(config.resolvedRules, defaults.resolved))
+  const [unres, setUnres] = useState(toText(config.unresolvedRules, defaults.unresolved))
+  const [saving, setSaving] = useState(false)
+  const [reOpen, setReOpen] = useState(false)
+  const t = new Date()
+  const [range, setRange] = useState<[Date, Date]>([new Date(t.getFullYear(), t.getMonth() - 1, 1), t])
+  const [starting, setStarting] = useState(false)
+  useEffect(() => { setRes(toText(config.resolvedRules, defaults.resolved)); setUnres(toText(config.unresolvedRules, defaults.unresolved)) }, [config, defaults])
+  const isDefault = !config.resolvedRules?.length && !config.unresolvedRules?.length
+  const lines = (x: string): string[] => x.split(/\r?\n/).map((y) => y.trim()).filter(Boolean)
+  const dirty = res !== toText(config.resolvedRules, defaults.resolved) || unres !== toText(config.unresolvedRules, defaults.unresolved)
+
+  const save = async (resolvedRules: string[], unresolvedRules: string[]): Promise<void> => {
+    setSaving(true)
+    try {
+      await api('/api/group/config', { method: 'PUT', body: { ...config, resolvedRules, unresolvedRules }, query: { dept: deptCode } })
+      Toast.success('已保存。之后分析的群问题按新标准判；以前的要按新标准重判，点「按新标准重新分析」')
+      onSaved()
+      setReOpen(true)
+    } catch (e) {
+      Toast.error((e as Error).message)
+    } finally {
+      setSaving(false)
+    }
+  }
+  const reanalyze = async (): Promise<void> => {
+    setStarting(true)
+    try {
+      await api('/api/issues/analyze', { body: { from: ymdOf(range[0]), to: ymdOf(range[1]) }, query: { dept: deptCode } })
+      Toast.success('已开始重新分析，在后台跑，进度在「群问题」页右上角')
+      setReOpen(false)
+    } catch (e) {
+      Toast.error((e as Error).message)
+    } finally {
+      setStarting(false)
+    }
+  }
+  return (
+    <div className="stack">
+      <div className="panel">
+        <div className="panel-title">是否解决的标准</div>
+        <div className="panel-desc">
+          AI 判断每个群问题「已解决 / 未解决」就按下面的条目来（原样写进给 AI 的说明里），一行一条，满足任意一条就判成那个状态；都对不上的判「判断不了」。
+          写清楚什么话、什么情况算，可以举例子，比如「员工说『我们这边优化一下』算已解决」。
+          改了之后，新分析的群问题按新标准判；以前的要点「按新标准重新分析」才会重判（会调 AI、花 token）。主管在「群问题」里手动改过的状态不受影响。
+        </div>
+        <div className="rule-row" style={{ alignItems: 'flex-start' }}><span>算已解决<em>满足任意一条就判已解决</em></span></div>
+        <TextArea value={res} onChange={setRes} autosize={{ minRows: 5, maxRows: 14 }} />
+        <div className="rule-row" style={{ alignItems: 'flex-start', marginTop: 16 }}><span>算未解决<em>只有这些情况才判未解决</em></span></div>
+        <TextArea value={unres} onChange={setUnres} autosize={{ minRows: 4, maxRows: 12 }} />
+        <div className="form-actions">
+          <Button theme="solid" loading={saving} disabled={!dirty} onClick={() => void save(lines(res), lines(unres))}>保存</Button>
+          <Button disabled={!dirty} onClick={() => { setRes(toText(config.resolvedRules, defaults.resolved)); setUnres(toText(config.unresolvedRules, defaults.unresolved)) }}>撤销改动</Button>
+          <Popconfirm title="恢复默认标准？" content="会删掉本部门改过的标准，恢复成平台默认的。" onConfirm={() => void save([], [])}>
+            <Button type="danger" disabled={isDefault}>恢复默认</Button>
+          </Popconfirm>
+          <Button onClick={() => setReOpen(true)}>按新标准重新分析</Button>
+          <span className="footnote" style={{ marginLeft: 'auto' }}>{isDefault ? '现在用的是默认标准' : '现在用的是本部门改过的标准'}</span>
+        </div>
+      </div>
+      <Modal title="按新标准重新分析" visible={reOpen} onCancel={() => setReOpen(false)} onOk={() => void reanalyze()} okText="开始" confirmLoading={starting}>
+        <div className="stack" style={{ gap: 12, paddingBottom: 8 }}>
+          <div className="notice" style={{ marginTop: 0 }}>
+            选要重判的日期，选中那天到今天的群问题都会按现在的标准重新让 AI 判一遍（大约每个群每天 1 次调用；11-16 ~ 12-01 全部重判约 260 次、40 万 tokens）。
+            主管手动改过的处理人 / 状态和核对结果不会丢。考核要用哪个月的数据，就从那个月 1 号选起。
+          </div>
+          <DatePicker type="dateRange" value={range} style={{ width: 280 }} disabledDate={(d) => !!d && d.getTime() > Date.now()}
+            onChange={(v) => { if (Array.isArray(v) && v[0] && v[1]) setRange([v[0] as Date, v[1] as Date]) }} />
+        </div>
+      </Modal>
+    </div>
+  )
+}
+
 /** 同步记录：每次同步的结果、挂靠提醒、采集中断 */
 const RunsTab: React.FC<{ runs: Run[] }> = ({ runs }) => {
   const last = runs.find((r) => r.status === 'success')
@@ -281,6 +362,9 @@ const GroupSettingsTab: React.FC = () => {
         <TabPane tab="员工挂靠" itemKey="staff"><div style={{ paddingTop: 16 }}><StaffTab deptCode={dept.code} /></div></TabPane>
         <TabPane tab="群筛选" itemKey="config">
           <div style={{ paddingTop: 16 }}>{status ? <ConfigTab deptCode={dept.code} config={status.config} onSaved={load} /> : <Spin />}</div>
+        </TabPane>
+        <TabPane tab="是否解决的标准" itemKey="rules">
+          <div style={{ paddingTop: 16 }}>{status ? <RulesTab deptCode={dept.code} config={status.config} defaults={status.ruleDefaults} onSaved={load} /> : <Spin />}</div>
         </TabPane>
         <TabPane tab="同步记录" itemKey="runs"><div style={{ paddingTop: 16 }}><RunsTab runs={status?.runs || []} /></div></TabPane>
       </Tabs>

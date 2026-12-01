@@ -13,9 +13,18 @@ export interface GroupConfig {
   selectedRooms: string[]
   /** 群聊停多久（分钟）开始 AI 整理 */
   gapMin: number
+  /** AI 判断「已解决 / 未解决」的标准（一条一项）；空 = 用默认的（issues/prompt.ts） */
+  resolvedRules: string[]
+  unresolvedRules: string[]
 }
 
-export const GROUP_DEFAULTS: GroupConfig = { roomFilterMode: 'keyword', roomKeyword: '', excludeKeywords: ['云雾API渠道'], selectedRooms: [], gapMin: 30 }
+/** 标准：数组或「一行一条」的文字都行；去空、去掉开头的「-」「1.」，最多 20 条、每条 300 字 */
+export function parseRules(v: unknown): string[] {
+  const list = Array.isArray(v) ? v.map(String) : typeof v === 'string' ? v.split(/\r?\n/) : []
+  return list.map((x) => x.trim().replace(/^([-*•·]|\d+[.、)）])\s*/, '').trim().slice(0, 300)).filter(Boolean).slice(0, 20)
+}
+
+export const GROUP_DEFAULTS: GroupConfig = { roomFilterMode: 'keyword', roomKeyword: '', excludeKeywords: ['云雾API渠道'], selectedRooms: [], gapMin: 30, resolvedRules: [], unresolvedRules: [] }
 
 /** 排除关键词：数组或「逗号 / 空格分开」的文字都行；去重、去空，最多 20 个 */
 export function parseKeywords(v: unknown): string[] {
@@ -44,7 +53,9 @@ export async function getGroupConfig(dept: Department): Promise<GroupConfig> {
     roomKeyword: typeof r.roomKeyword === 'string' ? r.roomKeyword : '',
     excludeKeywords: r.excludeKeywords === undefined ? GROUP_DEFAULTS.excludeKeywords : parseKeywords(r.excludeKeywords),
     selectedRooms: Array.isArray(r.selectedRooms) ? r.selectedRooms.map(String) : [],
-    gapMin: Number(r.gapMin) >= 5 && Number(r.gapMin) <= 240 ? Math.round(Number(r.gapMin)) : 30
+    gapMin: Number(r.gapMin) >= 5 && Number(r.gapMin) <= 240 ? Math.round(Number(r.gapMin)) : 30,
+    resolvedRules: parseRules(r.resolvedRules),
+    unresolvedRules: parseRules(r.unresolvedRules)
   }
 }
 

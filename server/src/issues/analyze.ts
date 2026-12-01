@@ -13,7 +13,7 @@ import { execute, now, query, transaction } from '../db'
 import { listDepartments, type Department } from '../auth'
 import { getDeptSetting, isSectionConfigured, type AISettings } from '../settings'
 import { AIConfigError, callAI, RetryableError } from '../ai/score'
-import { ISSUE_PROMPT, PROMPT_VERSION } from './prompt'
+import { buildIssuePrompt, PROMPT_VERSION } from './prompt'
 import { fetchGroups } from '../services/archive'
 import { getGroupConfig, roomCounted } from '../group/config'
 import { refreshIssueSessions } from './sessions'
@@ -275,7 +275,7 @@ function validate(raw: unknown, b: Built): { issues: AiIssue[] } | { error: stri
 }
 
 /** 调 AI + 校验；校验不过带着错误重试一次 */
-async function analyze(ai: AISettings, b: Built): Promise<{ issues: AiIssue[]; model: string; tokensIn: number; tokensOut: number }> {
+async function analyze(ai: AISettings, b: Built, prompt: string): Promise<{ issues: AiIssue[]; model: string; tokensIn: number; tokensOut: number }> {
   let feedback = ''
   let tokensIn = 0
   let tokensOut = 0
@@ -286,7 +286,7 @@ async function analyze(ai: AISettings, b: Built): Promise<{ issues: AiIssue[]; m
       try {
         r = await callAI(ai, {
           model: ai.model,
-          messages: [{ role: 'system', content: ISSUE_PROMPT }, { role: 'user', content: user }],
+          messages: [{ role: 'system', content: prompt }, { role: 'user', content: user }],
           temperature: 0,
           response_format: { type: 'json_object' }
         })
@@ -421,7 +421,9 @@ const running = new Map<string, AnalyzeProgress>()
 export const analyzeProgress = (deptCode: string): AnalyzeProgress | null => running.get(deptCode) ?? null
 
 /** 分析一个群从 from 到 to 的每一天（按天顺序，带缓存和回滚） */
-async function analyzeRoom(dept: Department, ai: AISettings, roomId: string, roomName: string, from: string, to: string, forceRange: boolean, quietSec: number, p: AnalyzeProgress): Promise<void> {
+async function analyzeRoom(dept: Department, ai: AISettings, prompt: string, roomId: string, roomName: string, from: string, to: string, forceRange: boolean, quietSec: number, p: AnalyzeProgress): Promise<void> {
+  // 输入指纹带上提示词：改了「是否解决的标准」，新分析的按新标准判
+  const promptSig = sha(PROMPT_VERSION, prompt)
   // 改了某天，后面各天都会被撤回，所以不管选到哪天，都一直重放到今天（输入没变的直接用缓存，不调 AI）；force 只对选的那段
   const today = dayOf(now())
   const [before] = await query<{ chain_hash: string; out_hash: string }>(
@@ -452,7 +454,7 @@ async function analyzeRoom(dept: Department, ai: AISettings, roomId: string, roo
     }
     // 先按「消息 + 之前的链」算这一天的输入指纹，判断要不要动
     const msgSig = sha(msgs.map((m) => `${m.msg_id}|${m.send_time}|${m.content}`).join('\n'))
-    const chain = sha(prevChain, prevOut, msgSig, PROMPT_VERSION, ai.model)
+    const chain = sha(prevChain, prevOut, msgSig, promptSig, ai.model)
     if (!force && run && run.applied && run.chain_hash === chain) {
       prevChain = chain
       prevOut = run.out_hash
@@ -472,7 +474,7 @@ async function analyzeRoom(dept: Department, ai: AISettings, roomId: string, roo
     } else {
       try {
         p.calls++
-        const r = await analyze(ai, b)
+        const r = await analyze(ai, b, prompt)
         issues = r.issues
         model = r.model
         tin = r.tokensIn
@@ -524,6 +526,7 @@ export async function startAnalyze(dept: Department, from: string, to: string, b
   if (from > to) throw new Error('日期不对（不能分析还没到的天）')
   const gc = await getGroupConfig(dept)
   const quietSec = gc.gapMin * 60
+  const prompt = buildIssuePrompt(gc.resolvedRules, gc.unresolvedRules)
   // 选中的群：同步时存过消息的群（room_name 取群会话里的名字，没有就用 ID）
   const allRooms = await query<{ room_id: string }>(
     'SELECT DISTINCT room_id FROM wg_messages WHERE send_time >= ? AND send_time < ?', [dayStart(from) - CARRY_DAYS * 86400, dayStart(to) + 86400]
@@ -556,7 +559,7 @@ export async function startAnalyze(dept: Department, from: string, to: string, b
         while (queue.length) {
           const roomId = queue.shift()!
           try {
-            await analyzeRoom(dept, ai, roomId, names.get(roomId) || '', from, to, force, quietSec, p)
+            await analyzeRoom(dept, ai, prompt, roomId, names.get(roomId) || '', from, to, force, quietSec, p)
           } catch (err) {
             if (err instanceof AIConfigError) { queue.length = 0; console.error(`[issues] AI 配置问题，停止分析：${err.message}`); break }
             console.error(`[issues] 群 ${roomId} 分析出错：${(err as Error).message}`)

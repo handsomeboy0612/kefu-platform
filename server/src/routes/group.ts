@@ -8,7 +8,8 @@ import { getDeptSetting, isSectionConfigured } from '../settings'
 import { deptProjectId } from '../members'
 import { archiveGet, fetchGroupMembers, fetchGroups, type ArchiveHealth } from '../services/archive'
 import { describeFetchError } from '../services/salesmartly'
-import { getGroupConfig, parseKeywords, saveGroupConfig, type GroupConfig } from '../group/config'
+import { getGroupConfig, parseKeywords, parseRules, saveGroupConfig, type GroupConfig } from '../group/config'
+import { DEFAULT_RESOLVED, DEFAULT_UNRESOLVED } from '../issues/prompt'
 import { GroupBusyError, groupProgress, startGroupSync } from '../group/sync'
 import { refreshIssueSessions } from '../issues/sessions'
 
@@ -52,6 +53,7 @@ export async function groupRoutes(app: FastifyInstance): Promise<void> {
       data: {
         archive,
         config: await getGroupConfig(dept),
+        ruleDefaults: { resolved: DEFAULT_RESOLVED, unresolved: DEFAULT_UNRESOLVED },
         progress: groupProgress(dept.code),
         sessionTotal: Number(cnt?.n || 0),
         lastMessageAt: Number(cnt?.last || 0),
@@ -67,14 +69,18 @@ export async function groupRoutes(app: FastifyInstance): Promise<void> {
   app.put('/api/group/config', async (req) => {
     const dept = await groupDept(req)
     const b = (req.body || {}) as Partial<GroupConfig>
-    const gapMin = Math.round(Number(b.gapMin))
+    const old = await getGroupConfig(dept)
+    const gapMin = Math.round(Number(b.gapMin ?? old.gapMin))
     if (!(gapMin >= 5 && gapMin <= 240)) throw new HttpError(400, '群聊停多久开始整理，要在 5~240 分钟之间')
     const c: GroupConfig = {
       roomFilterMode: b.roomFilterMode === 'manual' ? 'manual' : 'keyword',
       roomKeyword: String(b.roomKeyword || '').trim().slice(0, 50),
       excludeKeywords: parseKeywords(b.excludeKeywords),
       selectedRooms: Array.isArray(b.selectedRooms) ? b.selectedRooms.map(String).slice(0, 2000) : [],
-      gapMin
+      gapMin,
+      // 是否解决的标准：没传就保留原来的（群筛选那页保存时不会动它）
+      resolvedRules: 'resolvedRules' in b ? parseRules(b.resolvedRules) : old.resolvedRules,
+      unresolvedRules: 'unresolvedRules' in b ? parseRules(b.unresolvedRules) : old.unresolvedRules
     }
     if (c.roomFilterMode === 'manual' && !c.selectedRooms.length) throw new HttpError(400, '手动选群至少要选一个群')
     await saveGroupConfig(dept, c, req.user!.username)
