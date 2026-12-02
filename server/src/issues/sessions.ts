@@ -94,6 +94,8 @@ export interface IssueMetrics {
   ignored1h: number; ignored2h: number
   /** 明细（评分明细里显示）：首响从被 @ 派单还是客户提问算起、算了几轮、每次晾着客户（客户说话的时间、等了多久） */
   firstFrom: '' | 'called' | 'asked'; rounds: number; ignoredWaits: Array<{ at: number; sec: number }>
+  /** 首次响应从什么时候开始算（被 @ 或客户这一轮提问的时间，秒）；节假日阶梯、扣吃饭时间用 */
+  firstFromAt: number
 }
 
 /** 算时间要用的：认识的员工（判断「只 @ 同事的派单」） */
@@ -154,6 +156,7 @@ export function issueMetrics(msgs: IssueMsg[], handler: string, ctx: MetricsCtx,
     if (w > 3600) ignoredWaits.push({ at: waitStart, sec: w })
   }
   let firstFrom: '' | 'called' | 'asked' = ''
+  let firstFromAt = 0
   let calledAt = 0
   let firstReplyAt = 0
   let firstSec: number | null = null
@@ -179,6 +182,7 @@ export function issueMetrics(msgs: IssueMsg[], handler: string, ctx: MetricsCtx,
         firstReplyAt = at
         const from = calledAt || (pending.length ? roundStart(pending) : 0)
         firstFrom = calledAt ? 'called' : from ? 'asked' : ''
+        firstFromAt = from
         firstSec = from ? Math.max(0, at - from) : null
         if (firstSec !== null) waits.push(firstSec)
       } else {
@@ -220,6 +224,7 @@ export function issueMetrics(msgs: IssueMsg[], handler: string, ctx: MetricsCtx,
     ignored1h,
     ignored2h,
     firstFrom,
+    firstFromAt,
     rounds: waits.length,
     ignoredWaits
   }
@@ -270,7 +275,7 @@ async function refresh(dept: Department): Promise<{ upserted: number; removed: n
     if (!sysUserId) continue
     const handedFromSys = e.handedFrom ? memberOf.get(e.handedFrom) || 0 : 0
     const msgIds = json<string[]>(r.message_ids, [])
-    const sig = sha(JSON.stringify(['m9', r.day >= recent ? hour : 0, r.id, e, sysUserId, handedFromSys, r.summary, r.room_name, msgIds, Number(r.first_customer_at), Number(r.resolved_at)]))
+    const sig = sha(JSON.stringify(['m10', r.day >= recent ? hour : 0, r.id, e, sysUserId, handedFromSys, r.summary, r.room_name, msgIds, Number(r.first_customer_at), Number(r.resolved_at)]))
     want.set(issueSessionId(dept.id, r.room_id, r.anchor_msg_id), { r, e, sysUserId, handedFromSys: handedFromSys === sysUserId ? 0 : handedFromSys, msgIds, sig })
   }
 
@@ -304,14 +309,14 @@ async function refresh(dept: Department): Promise<{ upserted: number; removed: n
       const first = x.firstCustomerAt || Number(w.r.first_customer_at) || 0
       return [projectId, id, 'wg', w.r.room_id.slice(0, 128), w.sig, w.r.id, w.e.status, (w.r.summary || '').slice(0, 255),
         x.firstSec, x.avgSec, x.resolveSec, x.syncGapSec, w.e.difficulty, w.handedFromSys, w.handedFromSys ? w.e.handover : '', w.e.upstream ? 1 : 0, w.e.atAssigned ? 1 : 0,
-        w.e.ignoredOff ? 0 : x.ignored1h, w.e.ignoredOff ? 0 : x.ignored2h, '',
+        w.e.ignoredOff ? 0 : x.ignored1h, w.e.ignoredOff ? 0 : x.ignored2h, x.firstFromAt, '',
         (w.r.room_name || w.r.room_id).slice(0, 255), w.sysUserId, WG_CHANNEL, 0, x.start || first, x.end || first, first || x.start, 0, 0, '',
         ms.length, x.customerCnt, x.staffCnt, 1, 0, t]
     })
     for (let i = 0; i < values.length; i += 300) {
       await execute(
         `INSERT INTO ss_sessions (project_id, session_id, source, room_id, content_sig, issue_id, issue_status, issue_summary,
-           issue_first_sec, issue_avg_sec, issue_resolve_sec, issue_sync_gap_sec, issue_difficulty, issue_handed_from_sys, issue_handover, issue_upstream, issue_duty, issue_ignored1h, issue_ignored2h, chat_user_id,
+           issue_first_sec, issue_avg_sec, issue_resolve_sec, issue_sync_gap_sec, issue_difficulty, issue_handed_from_sys, issue_handover, issue_upstream, issue_duty, issue_ignored1h, issue_ignored2h, issue_first_from, chat_user_id,
            customer_name, sys_user_id, channel, channel_id, start_time, end_time, assign_time, star_score, quality_score, tags,
            msg_count, user_msg_count, kf_msg_count, msgs_synced, msg_fail, synced_at)
          VALUES ?
@@ -319,7 +324,7 @@ async function refresh(dept: Department): Promise<{ upserted: number; removed: n
            issue_summary = VALUES(issue_summary), issue_first_sec = VALUES(issue_first_sec), issue_avg_sec = VALUES(issue_avg_sec),
            issue_resolve_sec = VALUES(issue_resolve_sec), issue_sync_gap_sec = VALUES(issue_sync_gap_sec), issue_difficulty = VALUES(issue_difficulty),
            issue_handed_from_sys = VALUES(issue_handed_from_sys), issue_handover = VALUES(issue_handover), issue_upstream = VALUES(issue_upstream), issue_duty = VALUES(issue_duty),
-           issue_ignored1h = VALUES(issue_ignored1h), issue_ignored2h = VALUES(issue_ignored2h),
+           issue_ignored1h = VALUES(issue_ignored1h), issue_ignored2h = VALUES(issue_ignored2h), issue_first_from = VALUES(issue_first_from),
            customer_name = VALUES(customer_name), sys_user_id = VALUES(sys_user_id),
            start_time = VALUES(start_time), end_time = VALUES(end_time), assign_time = VALUES(assign_time), msg_count = VALUES(msg_count),
            user_msg_count = VALUES(user_msg_count), kf_msg_count = VALUES(kf_msg_count), synced_at = VALUES(synced_at)`,

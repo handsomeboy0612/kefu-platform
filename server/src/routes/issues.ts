@@ -292,7 +292,7 @@ export async function issueRoutes(app: FastifyInstance): Promise<void> {
     const fbBy = new Map(fbs.map((f) => [f.msgId, f]))
     // 评分明细：首响、均响、处理时效、是否解决逐项打分，晾着客户 / 交接遗漏 / 投诉抱怨表扬列出来
     const bd = P ? issueBreakdown(P, {
-      firstSec: mt.firstSec, firstFrom: mt.firstFrom, avgSec: mt.avgSec, rounds: mt.rounds, status: e.status, resolveSec: mt.resolveSec,
+      firstSec: mt.firstSec, firstFrom: mt.firstFrom, firstFromAt: mt.firstFromAt, avgSec: mt.avgSec, rounds: mt.rounds, status: e.status, resolveSec: mt.resolveSec,
       syncGapSec: mt.syncGapSec, upstream: e.upstream, ignoredWaits: mt.ignoredWaits, ignoredOff: e.ignoredOff,
       handedFromName: String(v.handedFromName || ''), handover: e.handover, atAssigned: e.atAssigned,
       feedback: fbs.filter((f) => f.targetUserId === e.handler || !e.handler).map((f) => ({ kind: f.kind, quote: String(f.quote), counted: !!f.counted }))

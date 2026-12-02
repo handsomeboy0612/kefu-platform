@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { Button, InputNumber, Input, Popconfirm, Spin, Switch, Toast } from '@douyinfe/semi-ui'
+import { Button, InputNumber, Input, Popconfirm, Spin, Switch, TextArea, Toast } from '@douyinfe/semi-ui'
 import { IconDelete, IconPlus } from '@douyinfe/semi-icons'
 import { api } from '../../api'
 import { useAuth } from '../../auth'
@@ -11,6 +11,7 @@ type Obj = Record<string, any>
 type Field =
   | { kind: 'num'; path: string; label: string; unit?: string; step?: number; hint?: string }
   | { kind: 'bool'; path: string; label: string; hint?: string }
+  | { kind: 'list'; path: string; label: string; hint?: string; placeholder?: string }
   | { kind: 'tiers'; path: string; label: string; hint?: string; cols: Array<{ key: string; label: string; unit?: string; text?: boolean; step?: number }> }
 
 interface Section { title: string; desc?: string; sum?: { paths: string[]; target: number | string }; fields: Field[] }
@@ -28,6 +29,7 @@ function set(o: Obj, path: string, v: unknown): Obj {
   return out
 }
 
+const MEAL = [{ key: 'start', label: '从', text: true }, { key: 'end', label: '到', text: true }]
 const RESP_TIER = [{ key: 'maxSec', label: '多少秒以内', unit: '秒' }, { key: 'percent', label: '得该项分值的', unit: '%', step: 0.1 }]
 const NIGHT_TIER = [{ key: 'maxSec', label: '多少秒以内', unit: '秒' }, { key: 'score', label: '直接得', unit: '分' }]
 const GRADES = [{ key: 'label', label: '等级', text: true }, { key: 'min', label: '分数线（≥）', unit: '分' }, { key: 'coeff', label: '绩效系数', step: 0.05 }]
@@ -191,10 +193,20 @@ const TECH_SCHEMA: Section[] = [
     ]
   },
   {
-    title: '第二项（对公群技术售后）· 响应速度', desc: '每个群问题单独打分，最后取平均。首次响应：从商务、主管或客户 @ 处理人让他看开始算；没人 @ 他、他自己接的，从客户这一轮提问开始算（1 分钟内连发的算一条，从最后一条算）→ 处理人第一次回应（「收到，正在看」「稍等」也算，只 @ 同事的派单不算）。平均响应：接手后客户每轮提问到处理人回应的平均；别的同事先回了的那一轮不算，客户只回「好的」「谢谢」不算提问。值班按全天有人算，不扣非值班时间。',
+    title: '第二项（对公群技术售后）· 响应速度', desc: '每个群问题单独打分，最后取平均。首次响应：从商务、主管或客户 @ 处理人让他看开始算；没人 @ 他、他自己接的，从客户这一轮提问开始算（1 分钟内连发的算一条，从最后一条算）→ 处理人第一次回应（「收到，正在看」「稍等」也算，只 @ 同事的派单不算）。平均响应：接手后客户每轮提问到处理人回应的平均；别的同事先回了的那一轮不算，客户只回「好的」「谢谢」不算提问。下面的首次响应阶梯是工作日用的，节假日 / 周末用下一块的阶梯。',
     fields: [
-      { kind: 'tiers', path: 'part2.firstRespTiers', label: '首次响应阶梯', cols: RESP_TIER },
-      { kind: 'tiers', path: 'part2.avgRespTiers', label: '平均响应阶梯', cols: RESP_TIER }
+      { kind: 'tiers', path: 'part2.firstRespTiers', label: '首次响应阶梯（工作日）', cols: RESP_TIER },
+      { kind: 'tiers', path: 'part2.avgRespTiers', label: '平均响应阶梯（工作日、节假日都用这套）', cols: RESP_TIER }
+    ]
+  },
+  {
+    title: '第二项（对公群技术售后）· 节假日 / 周末首次响应', desc: '客户提问（或被 @ 让处理人看）那天是节假日，首次响应就用这套阶梯，并且等待跨过吃饭时间的，饭点那段不算（比如 11:50 提问、13:05 回复，算 15 分钟）。周六周日自动算节假日；法定假、调休补班在下面填日期。只分首次响应，平均响应不分；网页接待（第一项）不受影响。',
+    fields: [
+      { kind: 'tiers', path: 'part2.holiday.firstRespTiers', label: '首次响应阶梯（节假日 / 周末）', cols: RESP_TIER },
+      { kind: 'tiers', path: 'part2.holiday.mealBreaks', label: '吃饭时间（不算进等待，HH:MM）', cols: MEAL },
+      { kind: 'bool', path: 'part2.holiday.mealOnWorkdays', label: '工作日也扣吃饭时间' },
+      { kind: 'list', path: 'part2.holiday.extraHolidays', label: '另外的节假日（法定假）', hint: '一行一个日期，如 2027-01-01；周六周日不用填', placeholder: '2027-01-01' },
+      { kind: 'list', path: 'part2.holiday.extraWorkdays', label: '调休补班日（周末但要上班，按工作日算）', hint: '一行一个日期', placeholder: '2027-02-07' }
     ]
   },
   {
@@ -233,6 +245,16 @@ const TECH_SCHEMA: Section[] = [
 ]
 
 interface RulesResp { rules: Obj; isDefault: boolean; updatedAt: number; updatedBy: string; template: 'cs' | 'tech'; defaults: Obj }
+
+/** 一行一个的列表（日期等）：边打边存文字，离开输入框时才拆成数组，免得回车换行被吃掉 */
+const ListInput: React.FC<{ value: string[]; placeholder?: string; onChange: (v: string[]) => void }> = ({ value, placeholder, onChange }) => {
+  const [text, setText] = useState(value.join('\n'))
+  useEffect(() => { setText(value.join('\n')) }, [value.join('\n')])
+  return (
+    <TextArea value={text} placeholder={placeholder} autosize={{ minRows: 2, maxRows: 8 }} style={{ width: 220 }}
+      onChange={setText} onBlur={() => onChange(text.split(/[\s,，、]+/).map((x) => x.trim()).filter(Boolean))} />
+  )
+}
 
 /** 设置 → 考核规则：按部门模板（客服部 / 技术支持部）生成表单 */
 const KpiRulesTab: React.FC = () => {
@@ -285,6 +307,14 @@ const KpiRulesTab: React.FC = () => {
         <div key={f.path} className="rule-row">
           <span>{f.label}{f.hint && <em>{f.hint}</em>}</span>
           <InputNumber value={get(rules, f.path)} step={f.step ?? 1} onChange={(v) => upd(f.path, v === '' ? 0 : Number(v))} suffix={f.unit} style={{ width: 140 }} />
+        </div>
+      )
+    }
+    if (f.kind === 'list') {
+      return (
+        <div key={f.path} className="rule-row" style={{ alignItems: 'flex-start' }}>
+          <span>{f.label}{f.hint && <em>{f.hint}</em>}</span>
+          <ListInput value={(get(rules, f.path) as string[]) || []} placeholder={f.placeholder} onChange={(v) => upd(f.path, v)} />
         </div>
       )
     }

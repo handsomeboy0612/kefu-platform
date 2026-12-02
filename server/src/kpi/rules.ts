@@ -90,6 +90,12 @@ export interface TechRules {
     solved: { dayEvening: VolumeCurve; night: VolumeCurve }
     firstRespTiers: ResponseTier[]
     avgRespTiers: ResponseTier[]
+    /**
+     * 节假日 / 周末的首次响应（平均响应不分）：客户提问（或被 @）那天是节假日，就用 firstRespTiers 这套阶梯；
+     * 等待跨过吃饭时间的，饭点那段不算（默认只在节假日扣，mealOnWorkdays 打开后工作日也扣）。
+     * 周六周日自动算节假日；extraHolidays 是另外的法定假（YYYY-MM-DD），extraWorkdays 是调休补班（周末但按工作日算）
+     */
+    holiday: { firstRespTiers: ResponseTier[]; mealBreaks: Array<{ start: string; end: string }>; mealOnWorkdays: boolean; extraHolidays: string[]; extraWorkdays: string[] }
     /** 难度加权：简单 ×1，一般 ×normal，疑难 ×hard（难度由主管在「群问题」里标，没标的按简单） */
     difficulty: { normal: number; hard: number }
     /**
@@ -145,6 +151,17 @@ export const TECH_DEFAULT_RULES: TechRules = {
       { maxSec: 90, percent: 100 }, { maxSec: 150, percent: 85 }, { maxSec: 210, percent: 70 },
       { maxSec: 300, percent: 50 }, { maxSec: 480, percent: 25 }
     ],
+    // 节假日阶梯默认和工作日一样，等主管按实际情况改；吃饭时间按技术支持部（2026-12-02 工单 TK-20261201-0042）
+    holiday: {
+      firstRespTiers: [
+        { maxSec: 60, percent: 100 }, { maxSec: 120, percent: 85 }, { maxSec: 180, percent: 70 },
+        { maxSec: 300, percent: 50 }, { maxSec: 600, percent: 25 }
+      ],
+      mealBreaks: [{ start: '12:00', end: '13:00' }, { start: '18:00', end: '19:30' }],
+      mealOnWorkdays: false,
+      extraHolidays: [],
+      extraWorkdays: []
+    },
     difficulty: { normal: 1.5, hard: 2 },
     timeliness: { fullSec: 3600, syncSec: 3600, syncedPercent: 70, upstreamPercent: 100 },
     closureRule: {
@@ -185,6 +202,13 @@ export interface ManualEntry {
 type Obj = Record<string, unknown>
 const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v)
 const arr = <T>(v: unknown, d: T[]): T[] => (Array.isArray(v) && v.length ? (v as T[]) : d)
+/** 日期列表：数组或「一行一个 / 逗号分开」的文字都行，去重、排序 */
+const dates = (v: unknown): string[] => {
+  const list = Array.isArray(v) ? v.map(String) : typeof v === 'string' ? v.split(/[\s,，、]+/) : []
+  return [...new Set(list.map((x) => x.trim()).filter(Boolean))].sort()
+}
+const HM_RE = /^([01]\d|2[0-3]):[0-5]\d$/
+const DATE_RE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/
 
 function mergeCs(raw: Obj): CsRules {
   const D = CS_DEFAULT_RULES
@@ -237,6 +261,14 @@ function mergeTech(raw: Obj): TechRules {
       solved: { dayEvening: curve(p2.solved?.dayEvening, D.part2.solved.dayEvening), night: curve(p2.solved?.night, D.part2.solved.night) },
       firstRespTiers: arr(p2.firstRespTiers, D.part2.firstRespTiers),
       avgRespTiers: arr(p2.avgRespTiers, D.part2.avgRespTiers),
+      holiday: {
+        firstRespTiers: arr(p2.holiday?.firstRespTiers, D.part2.holiday.firstRespTiers),
+        // 吃饭时间、日期列表可以清空，空数组照样保留
+        mealBreaks: Array.isArray(p2.holiday?.mealBreaks) ? p2.holiday!.mealBreaks.map((m) => ({ start: String(m?.start || '').trim(), end: String(m?.end || '').trim() })) : D.part2.holiday.mealBreaks,
+        mealOnWorkdays: p2.holiday?.mealOnWorkdays ?? D.part2.holiday.mealOnWorkdays,
+        extraHolidays: dates(p2.holiday?.extraHolidays),
+        extraWorkdays: dates(p2.holiday?.extraWorkdays)
+      },
       difficulty: { ...D.part2.difficulty, ...(p2.difficulty || {}) },
       timeliness: { ...D.part2.timeliness, ...(p2.timeliness || {}) },
       closureRule: { ...D.part2.closureRule, ...(p2.closureRule || {}), points: arr(p2.closureRule?.points, D.part2.closureRule.points) },
@@ -294,6 +326,15 @@ export function normalizeRules(dept: Department, input: unknown): AnyRules {
     const s2 = Object.values(r.part2.weights).reduce((a, b) => a + b, 0)
     if (Math.abs(s1 - 100) > 0.01) throw new Error(`第一项各小项分值合计要等于 100（现在是 ${s1}）`)
     if (Math.abs(s2 - 100) > 0.01) throw new Error(`第二项各小项分值合计要等于 100（现在是 ${s2}）`)
+    const H = r.part2.holiday
+    for (const m of H.mealBreaks) {
+      if (!HM_RE.test(m.start) || !HM_RE.test(m.end) || m.start >= m.end) throw new Error(`吃饭时间要写成 HH:MM，开始早于结束（如 12:00 ~ 13:00），现在是「${m.start} ~ ${m.end}」`)
+    }
+    for (const d of [...H.extraHolidays, ...H.extraWorkdays]) {
+      if (!DATE_RE.test(d)) throw new Error(`日期要写成 YYYY-MM-DD（如 2027-01-01），「${d}」不对`)
+    }
+    const both = H.extraHolidays.filter((d) => H.extraWorkdays.includes(d))
+    if (both.length) throw new Error(`${both.join('、')} 同时填在了节假日和调休补班里`)
     return r
   }
   const r = mergeCs(input)

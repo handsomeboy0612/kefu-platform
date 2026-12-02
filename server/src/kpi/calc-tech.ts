@@ -101,6 +101,8 @@ export interface TechKpiResult {
  * 处理时长（首次响应 → 解决）、期间最长多久没同步进度、难度（1 简单 / 2 一般 / 3 疑难）
  */
 export interface GroupThread {
+  /** firstFrom：首次响应从什么时候开始算（被 @ 或客户提问的时间，秒）；用来判断节假日、扣吃饭时间 */
+  firstFrom?: number
   firstSec: number | null; avgSec: number | null; status?: string; resolveSec?: number | null; syncGapSec?: number | null; difficulty?: number
   /** 依赖上游 / 研发：超时但按时同步了进度，处理时效按 upstreamPercent 算（考核标准：每次都按时同步得 100%） */
   upstream?: boolean
@@ -139,6 +141,47 @@ function curvePct(v: number, c: RateCurve): number {
   if (v >= c.mid) return c.full > c.mid ? c.midPercent + ((v - c.mid) / (c.full - c.mid)) * (100 - c.midPercent) : 100
   if (v > c.zero) return ((v - c.zero) / (c.mid - c.zero)) * c.midPercent
   return 0
+}
+
+const pad2 = (n: number): string => String(n).padStart(2, '0')
+const hmMin = (hm: string): number => Number(hm.slice(0, 2)) * 60 + Number(hm.slice(3, 5))
+
+/** 这一刻（秒）是不是节假日：调休补班优先，其次另外填的法定假，再看周六周日 */
+export function isHoliday(P: TechRules['part2'], sec: number): boolean {
+  const H = P.holiday
+  if (!H || !sec) return false
+  const d = new Date(sec * 1000)
+  const day = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+  if (H.extraWorkdays.includes(day)) return false
+  if (H.extraHolidays.includes(day)) return true
+  return d.getDay() === 0 || d.getDay() === 6
+}
+
+/** [a, b] 这段等待里吃饭时间有多少秒（只算节假日的饭点；mealOnWorkdays 打开时工作日也算） */
+export function mealOverlap(P: TechRules['part2'], a: number, b: number): number {
+  const H = P.holiday
+  if (!H || !H.mealBreaks.length || b <= a) return 0
+  const d = new Date(a * 1000)
+  d.setHours(0, 0, 0, 0)
+  let total = 0
+  for (let day = Math.floor(d.getTime() / 1000), n = 0; day < b && n < 62; day += 86400, n++) {
+    if (!H.mealOnWorkdays && !isHoliday(P, day + 43200)) continue
+    for (const m of H.mealBreaks) {
+      const s = day + hmMin(m.start) * 60
+      const e = day + hmMin(m.end) * 60
+      total += Math.max(0, Math.min(b, e) - Math.max(a, s))
+    }
+  }
+  return total
+}
+
+/** 一个群问题的首次响应按规则怎么算：节假日用节假日阶梯，扣掉吃饭时间 */
+export function firstRespEval(P: TechRules['part2'], firstSec: number | null | undefined, firstFrom?: number): { sec: number; raw: number; holiday: boolean; mealSec: number; tiers: ResponseTier[] } | null {
+  if (firstSec == null) return null
+  if (!firstFrom || !P.holiday) return { sec: firstSec, raw: firstSec, holiday: false, mealSec: 0, tiers: P.firstRespTiers }
+  const holiday = isHoliday(P, firstFrom)
+  const mealSec = mealOverlap(P, firstFrom, firstFrom + firstSec)
+  return { sec: Math.max(0, firstSec - mealSec), raw: firstSec, holiday, mealSec, tiers: holiday ? P.holiday.firstRespTiers : P.firstRespTiers }
 }
 
 /** 处理时效得分比例：只算已解决的问题 */
@@ -185,7 +228,7 @@ export const difficultyWeight = (P: TechRules['part2'], d: number | undefined): 
 export function issueScore(P: TechRules['part2'], t: GroupThread): { score: number | null; parts: Record<string, number | null> } {
   const w = P.weights
   const parts: Record<string, number | null> = {
-    firstResp: t.firstSec == null ? null : tierPct(t.firstSec, P.firstRespTiers),
+    firstResp: ((f) => (f ? tierPct(f.sec, f.tiers) : null))(firstRespEval(P, t.firstSec, t.firstFrom)),
     avgResp: t.avgSec == null ? null : tierPct(t.avgSec, P.avgRespTiers),
     timeliness: timelinessPct(P, t),
     closure: ((v) => (v === null ? null : v * 100))(closureValue(P, t.status))
@@ -333,11 +376,13 @@ function calcPart2(R: TechRules, m: ManualEntry, isNight: boolean, wg: GroupStat
   const vol = volumePct(weightedCnt, teamAvg, isNight ? P.solved.night : P.solved.dayEvening)
   const solved: KpiItem = { full: w.solved, score: (vol.pct / 100) * w.solved }
 
-  const firsts = own.map((t) => t.firstSec).filter((s): s is number => s !== null)
+  // 首次响应：每个问题按那天是工作日还是节假日套对应的阶梯（节假日扣掉吃饭时间）
+  const firstEvals = own.map((t) => firstRespEval(P, t.firstSec, t.firstFrom)).filter((f): f is NonNullable<typeof f> => !!f)
+  const firsts = firstEvals.map((f) => f.sec)
   const avgs = own.map((t) => t.avgSec).filter((s): s is number => s !== null)
   const meanPct = (secs: number[], tiers: ResponseTier[]): number | null =>
     secs.length ? secs.reduce((s, sec) => s + tierPct(sec, tiers), 0) / secs.length : null
-  const fp = meanPct(firsts, P.firstRespTiers)
+  const fp = firstEvals.length ? firstEvals.reduce((s, f) => s + tierPct(f.sec, f.tiers), 0) / firstEvals.length : null
   const ap = meanPct(avgs, P.avgRespTiers)
   const firstResp: KpiItem = { full: w.firstResp, score: fp === null ? null : (fp / 100) * w.firstResp }
   const avgResp: KpiItem = { full: w.avgResp, score: ap === null ? null : (ap / 100) * w.avgResp }
@@ -470,6 +515,8 @@ export interface BreakdownDeduction { name: string; points: number; detail: stri
 
 export interface BreakdownInput {
   firstSec: number | null; firstFrom: string; avgSec: number | null; rounds: number
+  /** 首次响应从什么时候开始算（秒），判断节假日、扣吃饭时间用 */
+  firstFromAt?: number
   status: string; resolveSec: number | null; syncGapSec: number | null; upstream: boolean
   ignoredWaits: Array<{ at: number; sec: number }>; ignoredOff: boolean
   handedFromName: string; handover: string
@@ -491,8 +538,14 @@ export function issueBreakdown(P: TechRules['part2'], x: BreakdownInput): { item
   if (x.firstSec === null) {
     items.push({ key: 'firstResp', name: '首次响应', full: w.firstResp, score: null, value: x.atAssigned ? '被 @ 了一直没回复' : '处理人没回应过客户', rule: '没有数据，不算' })
   } else {
-    const p = tierPct(x.firstSec, P.firstRespTiers)
-    items.push({ key: 'firstResp', name: '首次响应', full: w.firstResp, score: pct(p, w.firstResp), value: `${dur(x.firstSec)}（从${x.firstFrom === 'called' ? '被 @ 派单' : '客户提问'}算起）`, rule: tierText(x.firstSec, P.firstRespTiers) })
+    const f = firstRespEval(P, x.firstSec, x.firstFromAt)!
+    const p = tierPct(f.sec, f.tiers)
+    const meal = f.mealSec ? `，等了 ${dur(f.raw)}，扣掉吃饭时间 ${dur(f.mealSec)}` : ''
+    items.push({
+      key: 'firstResp', name: '首次响应', full: w.firstResp, score: pct(p, w.firstResp),
+      value: `${dur(f.sec)}（从${x.firstFrom === 'called' ? '被 @ 派单' : '客户提问'}算起${f.holiday ? '，节假日' : ''}${meal}）`,
+      rule: `${f.holiday ? '节假日阶梯：' : ''}${tierText(f.sec, f.tiers)}`
+    })
   }
   if (x.avgSec === null) {
     items.push({ key: 'avgResp', name: '平均响应', full: w.avgResp, score: null, value: '没有数据', rule: '不算' })
@@ -534,6 +587,6 @@ export function issueBreakdown(P: TechRules['part2'], x: BreakdownInput): { item
     else if (f.kind === 'praise') deductions.push({ name: '点名表扬', points: S.praise, detail: `「${f.quote.slice(0, 60)}」` })
   }
   // 单题分用不取整的分算（和会话记录列表里的一致）
-  const s = issueScore(P, { firstSec: x.firstSec, avgSec: x.avgSec, status: x.status, resolveSec: x.resolveSec, syncGapSec: x.syncGapSec, upstream: x.upstream })
+  const s = issueScore(P, { firstSec: x.firstSec, firstFrom: x.firstFromAt, avgSec: x.avgSec, status: x.status, resolveSec: x.resolveSec, syncGapSec: x.syncGapSec, upstream: x.upstream })
   return { items, deductions, score: s.score }
 }

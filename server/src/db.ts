@@ -410,6 +410,8 @@ export async function ensureSchema(): Promise<void> {
   await addColumn('ss_sessions', 'issue_ignored1h', 'issue_ignored1h TINYINT NOT NULL DEFAULT 0 AFTER issue_duty')
   await addColumn('ss_sessions', 'issue_ignored2h', 'issue_ignored2h TINYINT NOT NULL DEFAULT 0 AFTER issue_ignored1h')
   await addColumn('wg_issue_marks', 'override_ignored', 'override_ignored TINYINT NULL AFTER override_upstream')
+  // 群问题首次响应从什么时候开始算（秒）：节假日阶梯、扣吃饭时间用
+  await addColumn('ss_sessions', 'issue_first_from', 'issue_first_from BIGINT NOT NULL DEFAULT 0 AFTER issue_ignored2h')
   // 按时间切段的群会话（会话 ID wg_ 开头，source 是 wg 或 wgr；群问题是 wgi_ 开头）2026-11-26 弃用，删掉
   const OLD = "s.source IN ('wg', 'wgr') AND s.session_id LIKE 'wg\\_%'"
   await execute(`DELETE m FROM ss_messages m JOIN ss_sessions s ON s.project_id = m.project_id AND s.session_id = m.session_id WHERE ${OLD}`)

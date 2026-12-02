@@ -115,12 +115,12 @@ export async function issueCredits(projectId: string, deptId: number, begin: num
   const rows = await query<{
     sys_user_id: number; room_id: string; nickname: string; participate: number; active: number; at: number
     issue_status: string; issue_first_sec: number | null; issue_avg_sec: number | null; issue_resolve_sec: number | null; issue_sync_gap_sec: number | null
-    issue_difficulty: number; issue_handed_from_sys: number; issue_handover: string; issue_upstream: number; issue_ignored1h: number; issue_ignored2h: number
+    issue_difficulty: number; issue_handed_from_sys: number; issue_handover: string; issue_upstream: number; issue_ignored1h: number; issue_ignored2h: number; issue_first_from: number
     hf_name: string | null; hf_participate: number | null; hf_active: number | null
   }>(
     `SELECT s.sys_user_id, s.room_id, m.nickname, m.participate, m.active, s.assign_time at, s.issue_status, s.issue_first_sec, s.issue_avg_sec,
             s.issue_resolve_sec, s.issue_sync_gap_sec, s.issue_difficulty, s.issue_handed_from_sys, s.issue_handover, s.issue_upstream,
-            s.issue_ignored1h, s.issue_ignored2h,
+            s.issue_ignored1h, s.issue_ignored2h, s.issue_first_from,
             h.nickname hf_name, h.participate hf_participate, h.active hf_active
      FROM ss_sessions s
      JOIN members m ON m.project_id = s.project_id AND m.sys_user_id = s.sys_user_id AND m.department_id = ?
@@ -137,7 +137,7 @@ export async function issueCredits(projectId: string, deptId: number, begin: num
     out.push({
       sysUserId: Number(r.sys_user_id), name: r.nickname, participate: !!r.participate && !!r.active, at: Number(r.at), roomId: r.room_id,
       thread: {
-        firstSec: n(r.issue_first_sec), avgSec: n(r.issue_avg_sec), status: r.issue_status || 'unknown', resolveSec: n(r.issue_resolve_sec),
+        firstSec: n(r.issue_first_sec), firstFrom: Number(r.issue_first_from) || 0, avgSec: n(r.issue_avg_sec), status: r.issue_status || 'unknown', resolveSec: n(r.issue_resolve_sec),
         syncGapSec: n(r.issue_sync_gap_sec), difficulty, upstream: !!Number(r.issue_upstream), share: full ? 0.5 : 1,
         ignored1h: Number(r.issue_ignored1h) || 0, ignored2h: Number(r.issue_ignored2h) || 0
       }
