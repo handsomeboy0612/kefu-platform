@@ -378,7 +378,7 @@ export async function ensureSchema(): Promise<void> {
   await addColumn('ss_sessions', 'room_id', "room_id VARCHAR(128) NOT NULL DEFAULT '' AFTER source")
   // 群会话内容指纹：重复同步时内容没变就不重写消息
   await addColumn('ss_sessions', 'content_sig', "content_sig CHAR(64) NOT NULL DEFAULT '' AFTER room_id")
-  // 群问题（source = 'wg'）：对应的问题编号、状态（按主管改过的）、摘要
+  // 群问题（source = 'wg'）：对应的问题编号、状态（AI 判的）、摘要
   await addColumn('ss_sessions', 'issue_id', "issue_id BIGINT UNSIGNED NOT NULL DEFAULT 0 AFTER content_sig")
   await addColumn('ss_sessions', 'issue_status', "issue_status VARCHAR(12) NOT NULL DEFAULT '' AFTER issue_id")
   await addColumn('ss_sessions', 'issue_summary', "issue_summary VARCHAR(255) NOT NULL DEFAULT '' AFTER issue_status")
@@ -406,7 +406,7 @@ export async function ensureSchema(): Promise<void> {
   await addColumn('ss_sessions', 'issue_upstream', 'issue_upstream TINYINT NOT NULL DEFAULT 0 AFTER issue_handover')
   // 1 = 我方没人回复、按问题里被 @ 的本部门的人算的（以前是「当班负责人兜底」，2026-11-27 去掉了）
   await addColumn('ss_sessions', 'issue_duty', 'issue_duty TINYINT NOT NULL DEFAULT 0 AFTER issue_upstream')
-  // 晾着客户（程序按消息时间算：客户说话后超过 1 小时 / 2 小时没有任何员工回应的次数）；主管可以改成不扣
+  // 晾着客户（程序按消息时间算：客户说话后超过 1 小时 / 2 小时没有任何员工回应的次数）
   await addColumn('ss_sessions', 'issue_ignored1h', 'issue_ignored1h TINYINT NOT NULL DEFAULT 0 AFTER issue_duty')
   await addColumn('ss_sessions', 'issue_ignored2h', 'issue_ignored2h TINYINT NOT NULL DEFAULT 0 AFTER issue_ignored1h')
   await addColumn('wg_issue_marks', 'override_ignored', 'override_ignored TINYINT NULL AFTER override_upstream')

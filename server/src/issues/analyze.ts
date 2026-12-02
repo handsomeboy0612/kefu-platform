@@ -83,7 +83,7 @@ export interface AiIssue {
   feedback: AiFeedback[]
 }
 
-/** AI 标出的客户反馈（主管确认后计入第二项满意度） */
+/** AI 标出的客户反馈（AI 判断能归到本人的计入第二项满意度） */
 export interface AiFeedback { type: 'complaint' | 'mild' | 'praise'; msg_id: string; target_id: string; own_fault: boolean; reason: string }
 /** 存进 wg_issues.feedback 的：再带上消息时间和原话 */
 export interface StoredFeedback extends AiFeedback { at: number; quote: string }
@@ -336,7 +336,7 @@ async function applyDay(dept: Department, roomId: string, roomName: string, day:
   const created: number[] = []
   const prev: IssueRow[] = []
   const byId = new Map(b.msgs.map((m) => [m.msg_id, m]))
-  // 客户反馈带上消息时间和原话存起来（主管确认、绩效按时间段统计用）
+  // 客户反馈带上消息时间和原话存起来（绩效按时间段统计、页面显示用）
   const stored = (fb: AiFeedback[] | undefined): StoredFeedback[] => (fb || []).map((f) => {
     const m = byId.get(f.msg_id)
     return { ...f, at: m ? Number(m.send_time) : 0, quote: (m?.content || '').slice(0, 300) }

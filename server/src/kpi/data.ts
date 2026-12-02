@@ -106,7 +106,7 @@ export async function coverage(projectId: string, deptId: number, begin: number,
 export interface IssueCredit { sysUserId: number; name: string; participate: boolean; at: number; roomId: string; thread: GroupThread }
 
 /**
- * 对公群的群问题按人拆开（技术支持部第二项、统计看板共用）：处理人按主管改过的算（只算自己回复的，或者我方没人回复时被 @ 的）；
+ * 对公群的群问题按人拆开（技术支持部第二项、统计看板共用）：处理人按 AI 判的（只算自己回复的，或者我方没人回复时被 @ 的）；
  * 问题按客户第一次提问的时间算在哪天。交接完整的，交接人和处理人各记 0.5 个；不完整 / 没交接，交接人记 0、处理人记 1，
  * 交接人那一份的闭环按交接情况算（完整 0.8、不完整 0.4、没交接 0）。
  * 首响 / 均响 / 处理时长在把群问题写进会话记录时已经算好（issues/sessions.ts）。
@@ -169,7 +169,7 @@ export async function issueStats(projectId: string, deptId: number, begin: numbe
 
 /**
  * 群里 AI 标出的客户反馈（投诉 / 抱怨 / 表扬），按消息时间落在时段里、针对本部门成员的，按人汇总。
- * 默认按 AI 的判断：能归到本人身上的算（表扬都算），上游故障、价格、产品政策引起的不算；主管改过的按主管的。
+ * 按 AI 的判断：能归到本人身上的算（表扬都算），上游故障、价格、产品政策引起的不算。
  */
 export async function confirmedFeedback(projectId: string, deptId: number, begin: number, end: number): Promise<GroupFeedback> {
   const items = await feedbackItems(deptId)
@@ -191,9 +191,9 @@ export async function confirmedFeedback(projectId: string, deptId: number, begin
 export interface FeedbackItem {
   msgId: string; issueId: number; roomId: string; roomName: string; day: string; at: number; quote: string; reason: string
   aiKind: string; aiTarget: string; ownFault: boolean; handler: string
-  /** 主管判的（null = 没改，按 AI 的）；kind / target 是主管改过的优先 */
+  /** 以前主管改过的判定已不再生效，始终是 null；kind / target 都是 AI 的 */
   decision: 'ok' | 'no' | null; kind: string; target: string; by: string
-  /** 计不计入：主管改过的按主管的，没改的按 AI（能归到本人的算） */
+  /** 计不计入：按 AI（能归到本人的算，表扬都算） */
   counted: boolean
 }
 
@@ -203,19 +203,16 @@ export async function feedbackItems(deptId: number): Promise<FeedbackItem[]> {
     'SELECT id, room_id, room_name, day, handler_user_id, feedback FROM wg_issues WHERE department_id = ? AND feedback IS NOT NULL AND JSON_LENGTH(feedback) > 0',
     [deptId]
   )
-  const marks = new Map((await query<{ msg_id: string; decision: string; kind: string | null; target_user: string | null; updated_by: string }>(
-    'SELECT msg_id, decision, kind, target_user, updated_by FROM wg_feedback_marks WHERE department_id = ?', [deptId]
-  )).map((r) => [r.msg_id, r]))
   const out: FeedbackItem[] = []
   for (const r of rows) {
     const list = (typeof r.feedback === 'string' ? JSON.parse(r.feedback) : r.feedback) as Array<{ type: string; msg_id: string; target_id: string; own_fault: boolean; reason: string; at: number; quote: string }>
     for (const f of list || []) {
-      const k = marks.get(f.msg_id)
       out.push({
         msgId: f.msg_id, issueId: r.id, roomId: r.room_id, roomName: r.room_name || r.room_id, day: r.day, at: Number(f.at) || 0, quote: f.quote || '', reason: f.reason || '',
         aiKind: f.type, aiTarget: f.target_id || '', ownFault: !!f.own_fault, handler: r.handler_user_id,
-        decision: (k?.decision as 'ok' | 'no' | undefined) ?? null, kind: k?.kind || f.type, target: k?.target_user || f.target_id || r.handler_user_id, by: k?.updated_by || '',
-        counted: k ? k.decision === 'ok' : !!f.own_fault || f.type === 'praise'
+        decision: null, kind: f.type, target: f.target_id || r.handler_user_id, by: '',
+        // 完全按 AI 的判断：能归到本人的算（表扬都算）；以前主管改过的记录（wg_feedback_marks）不再生效
+        counted: !!f.own_fault || f.type === 'praise'
       })
     }
   }

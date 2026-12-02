@@ -89,7 +89,7 @@ const GroupSection: React.FC<{ g: NonNullable<Dashboard['group']> }> = ({ g }) =
         <div className="panel">
           <div className="panel-title">每日已解决</div>
           <LineChart data={g.daily.map((d) => ({ label: d.date, value: d.resolved }))} valueName="已解决" formatX={md} />
-          <div className="footnote">AI 判断的状态，主管在「群问题」里改过的按改过的算。</div>
+          <div className="footnote">按 AI 判断的状态算。</div>
         </div>
       </div>
       <div className="panel" style={{ padding: 0, overflow: 'hidden' }}>

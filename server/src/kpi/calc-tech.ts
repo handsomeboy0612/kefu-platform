@@ -3,7 +3,7 @@
  * 总 KPI = 第一项·客服接待 × part1Weight% + 第二项·对公群技术售后 × part2Weight% + 主管评分。
  * 某一小项没数据就不计分，大项得分 = 实际得分 ÷ 能考核小项的满分合计 × 100；加分扣分在折算后统一加减。
  *
- * 第二项（对公群）：按《技术支持部绩效考核标准》第三部分，按 AI 整理的群问题算（处理人、状态、难度按主管改过的）。
+ * 第二项（对公群）：按《技术支持部绩效考核标准》第三部分，按 AI 整理的群问题算（处理人、状态、难度都按 AI 判的）。
  * 没有对公群问题的人第二项不考核，总 KPI 按第一项折算。
  */
 import type { GradeRule, ManualEntry, RateCurve, ResponseTier, TechRules, VolumeCurve } from './rules'
@@ -69,7 +69,7 @@ export interface TechPart2 {
   unknownCnt: number
   /** 交接给别人、别人接着处理的问题数 */
   handedOutCnt: number
-  /** 群里 AI 标出的投诉 / 抱怨 / 表扬（AI 判断能归到本人的；主管改过的按改过的，已经加进满意度） */
+  /** 群里 AI 标出的投诉 / 抱怨 / 表扬（AI 判断能归到本人的，已经加进满意度） */
   feedback: { complaint: number; mild: number; praise: number }
   /** 程序自动算的扣分次数（已经加进扣分）：晾着客户超过 1 小时 / 2 小时、交接遗漏 */
   autoIgnored1h: number
@@ -116,7 +116,7 @@ export interface GroupThread {
   /** 交接遗漏（AI 判出没交接，扣在交接人） */
   handoverMiss?: number
 }
-/** 主管确认的客户反馈（AI 从群里标出来的），加在人工录入的投诉 / 抱怨 / 表扬上 */
+/** AI 从群里标出、判断能归到本人的客户反馈，加在人工录入的投诉 / 抱怨 / 表扬上 */
 export type GroupFeedback = Record<string, { complaint: number; mild: number; praise: number }>
 /** 对公群每人的群问题（或规则群会话） */
 export type GroupStats = Record<string, { name: string; roomCnt: number; threads: GroupThread[] }>
@@ -398,7 +398,7 @@ function calcPart2(R: TechRules, m: ManualEntry, isNight: boolean, wg: GroupStat
   const closure: KpiItem = { full: w.closure, score: closureRate === null ? null : (closurePct(closureRate, P.closureRule.points) / 100) * w.closure }
   const resolveSecs = own.filter((t) => t.status === 'resolved').map((t) => t.resolveSec).filter((s): s is number => s != null)
 
-  // 满意度：人工录入的 + 群里 AI 标出、主管确认的
+  // 满意度：人工录入的 + 群里 AI 标出、能归到本人的
   const S = P.satisfaction
   const complaints = (m.p2Complaints || 0) + fb.complaint
   const satisfaction: KpiItem = { full: w.satisfaction, score: Math.max(0, w.satisfaction - complaints * S.complaint - ((m.p2MildComplaints || 0) + fb.mild) * S.mild) }

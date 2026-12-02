@@ -1,13 +1,13 @@
 /**
- * 群问题接口（AI 分问题的结果）：列表、每人汇总、详情、主管核对和修改（处理人 / 状态 / 难度 / 交接 / 依赖上游）、
- * AI 标出的客户反馈（投诉 / 抱怨 / 表扬）的确认。技术支持部第二项按这里的结果计分。
+ * 群问题接口（AI 分问题的结果）：列表、每人汇总、详情、AI 标出的客户反馈（投诉 / 抱怨 / 表扬）、重新分析。
+ * 技术支持部第二项按这里的结果计分，完全以 AI 的判断为准（2026-12-02 起去掉了主管核对和修改）。
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { audit, HttpError, resolveDepartment, type Department } from '../auth'
-import { execute, now, query } from '../db'
+import { query } from '../db'
 import { deptProjectId } from '../members'
 import { AnalyzeBusyError, analyzeProgress, startAnalyze } from '../issues/analyze'
-import { effective, firstAt, issueMetrics, metricsCtx, refreshIssueSessions, type EffIssue, type IssueMsg, type IssueMetrics, type MetricsCtx } from '../issues/sessions'
+import { effective, firstAt, issueMetrics, metricsCtx, type EffIssue, type IssueMsg, type IssueMetrics, type MetricsCtx } from '../issues/sessions'
 import { feedbackItems, type FeedbackItem } from '../kpi/data'
 import { getRules, type TechRules } from '../kpi/rules'
 import { closureValue, difficultyWeight, issueBreakdown } from '../kpi/calc-tech'
@@ -60,7 +60,7 @@ interface Ctx { staff: Awaited<ReturnType<typeof staffIndex>>; members: Awaited<
 const loadCtx = async (dept: Department): Promise<Ctx> => ({ staff: await staffIndex(dept), members: await memberIndex(dept) })
 /** 本部门的人（企微 user_id 挂到了本部门成员上）：没人回复的问题，按问题里被 @ 的这些人算 */
 const inDept = (c: Ctx) => (userId: string): boolean => { const st = c.staff.get(userId); return !!st && c.members.has(st.sysUserId) }
-const noAiHandler = (r: IssueRow): boolean => (r.override_handler === null || r.override_handler === undefined) && !r.handler_user_id
+const noAiHandler = (r: IssueRow): boolean => !r.handler_user_id
 
 /** 按现在的处理人、状态算每个问题的首响 / 均响 / 处理时效（和绩效第二项、会话记录同一个口径） */
 async function metricsFor(rows: IssueRow[], ctx: MetricsCtx, eff: Map<number, EffIssue>): Promise<Map<number, IssueMetrics>> {
@@ -78,10 +78,9 @@ async function metricsFor(rows: IssueRow[], ctx: MetricsCtx, eff: Map<number, Ef
 const DIFF_TEXT: Record<number, string> = { 1: '简单', 2: '一般', 3: '疑难' }
 
 function view(r: IssueRow, c: Ctx, e: EffIssue, mt?: IssueMetrics): Record<string, unknown> {
-  const { staff, members } = c
+  const { staff } = c
   const st = staff.get(e.handler)
   const hf = e.handedFrom ? staff.get(e.handedFrom) : undefined
-  const has = (v: unknown): boolean => v !== null && v !== undefined
   const fb = json<Array<{ msg_id: string }>>(r.feedback, [])
   return {
     id: r.id,
@@ -104,7 +103,6 @@ function view(r: IssueRow, c: Ctx, e: EffIssue, mt?: IssueMetrics): Record<strin
     aiHandlerName: r.handler_user_id ? staff.get(r.handler_user_id)?.nick || r.handler_user_id : '',
     status: e.status,
     aiStatus: r.status,
-    overridden: has(r.override_handler) || !!r.override_status || has(r.override_handed_from) || has(r.override_handover) || has(r.override_upstream) || has(r.override_ignored),
     evidence: r.evidence || '',
     firstCustomerAt: Number(r.first_customer_at),
     firstReplySec: mt ? mt.firstSec : null,
@@ -121,8 +119,6 @@ function view(r: IssueRow, c: Ctx, e: EffIssue, mt?: IssueMetrics): Record<strin
     handover: e.handover,
     upstream: e.upstream,
     feedbackCount: fb.length,
-    review: r.boundary_ok === null && r.handler_ok === null && r.status_ok === null ? null
-      : { boundaryOk: r.boundary_ok, handlerOk: r.handler_ok, statusOk: r.status_ok, note: r.note || '', by: r.mark_by || '' }
   }
 }
 
@@ -154,7 +150,7 @@ function feedbackView(f: FeedbackItem, c: Ctx): Record<string, unknown> & { msgI
 const avg = (xs: number[]): number | null => (xs.length ? Math.round(xs.reduce((a, b) => a + b, 0) / xs.length) : null)
 
 export async function issueRoutes(app: FastifyInstance): Promise<void> {
-  /** 问题列表 + 每人汇总 + 核对准确率 + 分析情况 */
+  /** 问题列表 + 每人汇总 + 分析情况 */
   app.get('/api/issues', async (req) => {
     const dept = await groupDept(req)
     const q = req.query as Record<string, string | undefined>
@@ -220,10 +216,6 @@ export async function issueRoutes(app: FastifyInstance): Promise<void> {
       avgFirstSec: avg(p.first), avgResolveSec: avg(p.resolve)
     })).sort((a, b) => b.issues - a.issues)
 
-    // 核对准确率：三项都核对过的问题里，三项全对的比例
-    const reviewed = all.filter((x) => x.review && (x.review as { boundaryOk: number | null }).boundaryOk !== null && (x.review as { handlerOk: number | null }).handlerOk !== null && (x.review as { statusOk: number | null }).statusOk !== null)
-    const ok = (k: 'boundaryOk' | 'handlerOk' | 'statusOk'): number => reviewed.filter((x) => (x.review as Record<string, number>)[k] === 1).length
-    const allOk = reviewed.filter((x) => { const r = x.review as Record<string, number>; return r.boundaryOk === 1 && r.handlerOk === 1 && r.statusOk === 1 }).length
 
     // 筛选 + 分页
     let list = all
@@ -232,9 +224,6 @@ export async function issueRoutes(app: FastifyInstance): Promise<void> {
     else if (q.handler === 'at') list = list.filter((x) => x.atAssigned)
     else if (q.handler) list = list.filter((x) => String(x.ownerSysUserId) === q.handler || String(x.handedFromSysUserId) === q.handler)
     if (q.status && STATUS.includes(q.status)) list = list.filter((x) => x.status === q.status)
-    if (q.review === 'unreviewed') list = list.filter((x) => !x.review)
-    else if (q.review === 'reviewed') list = list.filter((x) => !!x.review)
-    else if (q.review === 'wrong') list = list.filter((x) => { const r = x.review as Record<string, number> | null; return !!r && (r.boundaryOk === 0 || r.handlerOk === 0 || r.statusOk === 0) })
     const kw = (q.keyword || '').trim()
     if (kw) list = list.filter((x) => `${x.summary} ${x.roomName} ${x.evidence}`.includes(kw))
     const page = Math.max(1, Number(q.page) || 1)
@@ -256,7 +245,6 @@ export async function issueRoutes(app: FastifyInstance): Promise<void> {
         // AI 判断计入的投诉 / 抱怨 / 表扬（针对本部门参与考核的人的）
         feedbackCounted: (await feedbackItems(dept.id)).filter((f) => f.counted && f.day >= from && f.day <= to && !!c.staff.get(f.target)?.counted).length,
         summary,
-        accuracy: { reviewed: reviewed.length, allOk, boundaryOk: ok('boundaryOk'), handlerOk: ok('handlerOk'), statusOk: ok('statusOk') },
         analysis: {
           progress: analyzeProgress(dept.code),
           ok: Number(runs.find((r) => r.status === 'ok')?.n || 0),
@@ -284,7 +272,7 @@ export async function issueRoutes(app: FastifyInstance): Promise<void> {
       'SELECT msg_id, sender_id, sender_name, is_staff, is_self, at_list, content, send_time FROM wg_messages WHERE msg_id IN (?) ORDER BY send_time, msg_id', [ids]
     ) : []
     const e = effective(r, noAiHandler(r) ? firstAt(msgs, inDept(c)) : '')
-    // 按现在的处理人（主管改过的优先）算首响 / 均响 / 处理时长和单题分（第二项规则）
+    // 按 AI 判的处理人算首响 / 均响 / 处理时长和单题分（第二项规则）
     const mt = issueMetrics(msgs, e.handler, await metricsCtx(), e.status, Number(r.resolved_at))
     const v = view(r, c, e, mt)
     const P = dept.kpiTemplate === 'tech' ? ((await getRules(dept)).rules as TechRules).part2 : null
@@ -325,60 +313,6 @@ export async function issueRoutes(app: FastifyInstance): Promise<void> {
     }
   })
 
-  async function mark(req: FastifyRequest, patch: Record<string, unknown>): Promise<void> {
-    const dept = await groupDept(req)
-    const id = Number((req.params as { id: string }).id)
-    const [r] = await query<{ room_id: string; anchor_msg_id: string }>('SELECT room_id, anchor_msg_id FROM wg_issues WHERE department_id = ? AND id = ?', [dept.id, id])
-    if (!r) throw new HttpError(404, '问题不存在')
-    const cols = Object.keys(patch)
-    await execute(
-      `INSERT INTO wg_issue_marks (department_id, room_id, anchor_msg_id, ${cols.join(', ')}, updated_by, updated_at)
-       VALUES (?, ?, ?, ${cols.map(() => '?').join(', ')}, ?, ?)
-       ON DUPLICATE KEY UPDATE ${cols.map((c) => `${c} = VALUES(${c})`).join(', ')}, updated_by = VALUES(updated_by), updated_at = VALUES(updated_at)`,
-      [dept.id, r.room_id, r.anchor_msg_id, ...cols.map((c) => patch[c]), req.user!.username, now()]
-    )
-    await audit(req, 'issue_mark', `${id}`, patch, dept.id)
-  }
-
-  /** 核对：问题边界、处理人、状态三项各自对不对（null = 没核对） */
-  app.put('/api/issues/:id/review', async (req) => {
-    const b = (req.body || {}) as { boundaryOk?: number | null; handlerOk?: number | null; statusOk?: number | null; note?: string }
-    const v = (x: unknown): number | null => (x === 1 || x === true ? 1 : x === 0 || x === false ? 0 : null)
-    await mark(req, { boundary_ok: v(b.boundaryOk), handler_ok: v(b.handlerOk), status_ok: v(b.statusOk), note: String(b.note || '').slice(0, 1000) })
-    return { success: true }
-  })
-
-  /**
-   * 主管修改（null = 恢复 AI 的判断）；改过的 AI 重跑也不覆盖：
-   * 处理人（'' = 不归任何人）、状态、难度（1 简单 / 2 一般 / 3 疑难）、交接人（'' = 没有交接）、交接情况（full / part / none）、依赖上游
-   */
-  app.put('/api/issues/:id/override', async (req) => {
-    const b = (req.body || {}) as { handlerUserId?: string | null; status?: string | null; difficulty?: number | null; handedFromUserId?: string | null; handover?: string | null; upstream?: boolean | null; ignored?: boolean | null }
-    const patch: Record<string, unknown> = {}
-    if ('handlerUserId' in b) patch.override_handler = b.handlerUserId === null || b.handlerUserId === undefined ? null : String(b.handlerUserId).slice(0, 128)
-    if ('status' in b) {
-      if (b.status !== null && b.status !== undefined && !STATUS.includes(String(b.status))) throw new HttpError(400, '状态不对')
-      patch.override_status = b.status ?? null
-    }
-    if ('difficulty' in b) {
-      if (b.difficulty !== null && b.difficulty !== undefined && ![1, 2, 3].includes(Number(b.difficulty))) throw new HttpError(400, '难度不对')
-      patch.difficulty = b.difficulty == null ? null : Number(b.difficulty)
-    }
-    if ('handedFromUserId' in b) patch.override_handed_from = b.handedFromUserId == null ? null : String(b.handedFromUserId).slice(0, 128)
-    if ('handover' in b) {
-      if (b.handover != null && !['full', 'part', 'none'].includes(String(b.handover))) throw new HttpError(400, '交接情况不对')
-      patch.override_handover = b.handover ?? null
-    }
-    if ('upstream' in b) patch.override_upstream = b.upstream == null ? null : b.upstream ? 1 : 0
-    // 晾着客户：false = 这个问题不扣（比如客户自己说了不急），null = 按程序算
-    if ('ignored' in b) patch.override_ignored = b.ignored === false ? 0 : null
-    if (!Object.keys(patch).length) throw new HttpError(400, '没有要改的')
-    await mark(req, patch)
-    // 会话记录里这一行跟着改（处理人换了会挂到新的人名下）
-    await refreshIssueSessions(await groupDept(req))
-    return { success: true }
-  })
-
   /** AI 标出的客户反馈（投诉 / 抱怨 / 表扬）：按问题开始日期筛，decision = pending / ok / no */
   app.get('/api/issues/feedback', async (req) => {
     const dept = await groupDept(req)
@@ -389,33 +323,10 @@ export async function issueRoutes(app: FastifyInstance): Promise<void> {
     let list = (await feedbackItems(dept.id)).filter((f) => f.day >= from && f.day <= to)
     if (q.decision === 'counted') list = list.filter((f) => f.counted)
     else if (q.decision === 'not') list = list.filter((f) => !f.counted)
-    else if (q.decision === 'changed') list = list.filter((f) => f.decision !== null)
     // 默认只列针对本部门参与考核的人的（只有这些计入绩效）；计入的排前面
     if (q.scope !== 'all') list = list.filter((f) => !!c.staff.get(f.target)?.counted)
     list.sort((a, b) => Number(b.counted) - Number(a.counted) || b.at - a.at)
     return { success: true, data: list.map((f) => feedbackView(f, c)) }
-  })
-
-  /** 主管改一条客户反馈：decision = ok 算 / no 不算 / null 恢复 AI 的判断；可以改类型和针对的人 */
-  app.put('/api/issues/feedback/:msgId', async (req) => {
-    const dept = await groupDept(req)
-    const msgId = (req.params as { msgId: string }).msgId
-    const b = (req.body || {}) as { decision?: string | null; kind?: string | null; targetUserId?: string | null }
-    const item = (await feedbackItems(dept.id)).find((f) => f.msgId === msgId)
-    if (!item) throw new HttpError(404, '没有这条客户反馈')
-    if (b.decision == null) {
-      await execute('DELETE FROM wg_feedback_marks WHERE department_id = ? AND msg_id = ?', [dept.id, msgId])
-    } else {
-      if (!['ok', 'no'].includes(String(b.decision))) throw new HttpError(400, '判定不对')
-      if (b.kind != null && !['complaint', 'mild', 'praise'].includes(String(b.kind))) throw new HttpError(400, '类型不对')
-      await execute(
-        `INSERT INTO wg_feedback_marks (department_id, msg_id, decision, kind, target_user, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE decision = VALUES(decision), kind = VALUES(kind), target_user = VALUES(target_user), updated_by = VALUES(updated_by), updated_at = VALUES(updated_at)`,
-        [dept.id, msgId, b.decision, b.kind ?? null, b.targetUserId ? String(b.targetUserId).slice(0, 128) : null, req.user!.username, now()]
-      )
-    }
-    await audit(req, 'issue_feedback', msgId, b, dept.id)
-    return { success: true }
   })
 
   /** 手动重新分析一段时间（force = 不用缓存，全部重调 AI） */

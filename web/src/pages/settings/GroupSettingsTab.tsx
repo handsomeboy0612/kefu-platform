@@ -178,7 +178,7 @@ const ConfigTab: React.FC<{ deptCode: string; config: GroupConfig; onSaved: () =
 const pad2 = (n: number): string => String(n).padStart(2, '0')
 const ymdOf = (d: Date): string => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
 
-/** 是否解决的标准：AI 判断「已解决 / 未解决」按这里的条目来，一行一条，主管可以改 */
+/** 是否解决的标准：AI 判断「已解决 / 未解决」按这里的条目来，一行一条；结果完全以 AI 为准，要调整就改这里的标准 */
 const RulesTab: React.FC<{ deptCode: string; config: GroupConfig; defaults: { resolved: string[]; unresolved: string[] }; onSaved: () => void }> = ({ deptCode, config, defaults, onSaved }) => {
   const toText = (xs: string[] | undefined, d: string[]): string => (xs && xs.length ? xs : d).join('\n')
   const [res, setRes] = useState(toText(config.resolvedRules, defaults.resolved))
@@ -225,7 +225,7 @@ const RulesTab: React.FC<{ deptCode: string; config: GroupConfig; defaults: { re
         <div className="panel-desc">
           AI 判断每个群问题「已解决 / 未解决」就按下面的条目来（原样写进给 AI 的说明里），一行一条，满足任意一条就判成那个状态；都对不上的判「判断不了」。
           写清楚什么话、什么情况算，可以举例子，比如「员工说『我们这边优化一下』算已解决」。
-          改了之后，新分析的群问题按新标准判；以前的要点「按新标准重新分析」才会重判（会调 AI、花 token）。主管在「群问题」里手动改过的状态不受影响。
+          改了之后，新分析的群问题按新标准判；以前的要点「按新标准重新分析」才会重判（会调 AI、花 token）。群问题的结果完全以 AI 为准，觉得哪类判错了，就改这里的标准再重新分析。
         </div>
         <div className="rule-row" style={{ alignItems: 'flex-start' }}><span>算已解决<em>满足任意一条就判已解决</em></span></div>
         <TextArea value={res} onChange={setRes} autosize={{ minRows: 5, maxRows: 14 }} />
@@ -245,7 +245,7 @@ const RulesTab: React.FC<{ deptCode: string; config: GroupConfig; defaults: { re
         <div className="stack" style={{ gap: 12, paddingBottom: 8 }}>
           <div className="notice" style={{ marginTop: 0 }}>
             选要重判的日期，选中那天到今天的群问题都会按现在的标准重新让 AI 判一遍（大约每个群每天 1 次调用；11-16 ~ 12-01 全部重判约 260 次、40 万 tokens）。
-            主管手动改过的处理人 / 状态和核对结果不会丢。考核要用哪个月的数据，就从那个月 1 号选起。
+            考核要用哪个月的数据，就从那个月 1 号选起。
           </div>
           <DatePicker type="dateRange" value={range} style={{ width: 280 }} disabledDate={(d) => !!d && d.getTime() > Date.now()}
             onChange={(v) => { if (Array.isArray(v) && v[0] && v[1]) setRange([v[0] as Date, v[1] as Date]) }} />

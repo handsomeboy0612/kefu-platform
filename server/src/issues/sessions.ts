@@ -1,7 +1,7 @@
 /**
  * 会话记录里的对公群 = AI 整理出的群问题：一个问题一行（source = 'wg'，渠道 -2），挂在处理人名下。
- * - 处理人按主管改过的算；只挂本部门成员处理的问题（商务等处理的、没人处理的只在「群问题」里看）
- * 群问题有变化（分析完、主管改了处理人 / 状态、员工挂靠变了）就对一遍；内容指纹没变的不动。
+ * - 处理人按 AI 判的（我方没人回复的按被 @ 的支持部的人）；只挂本部门成员处理的问题（商务等处理的、没人处理的只在「群问题」里看）
+ * 群问题有变化（分析完、员工挂靠变了）就对一遍；内容指纹没变的不动。
  * 同时按处理人算好首次响应 / 平均响应 / 处理时长 / 最长没同步进度的时间，绩效第二项和会话记录里的单题分直接用。
  */
 import { createHash } from 'crypto'
@@ -35,9 +35,9 @@ export interface EffIssue {
   /** 我方没人回复、处理人是按问题里被 @ 的本部门的人算的 */
   atAssigned: boolean
   status: string
-  /** 晾着客户主管改成了不扣 */
+  /** 晾着客户不扣（主管修改已去掉，始终是 false） */
   ignoredOff: boolean
-  /** 1 简单 / 2 一般 / 3 疑难：AI 判的，主管改过的优先 */
+  /** 1 简单 / 2 一般 / 3 疑难：AI 判的 */
   difficulty: number
   difficultyAi: number
   difficultyMarked: boolean
@@ -47,30 +47,28 @@ export interface EffIssue {
   upstream: boolean
 }
 
-const has = (v: unknown): boolean => v !== null && v !== undefined
-
 /**
- * 主管改过的优先，其次 AI 的。问题只算到两种人头上：自己回复处理了的（AI 判的处理人），或者被 @ 了让他看的（商务、主管、客户 @ 了支持部的人）——
+ * 群问题的处理人 / 状态 / 难度 / 交接 / 依赖上游都按 AI 的判断。问题只算到两种人头上：自己回复处理了的（AI 判的处理人），或者被 @ 了让他看的（商务、主管、客户 @ 了支持部的人）——
  * AI 判出我方没人回复、主管也没改的，atOwner = 问题里第一个被 @ 的本部门的人；没人被 @ 就不算任何人。
  */
 export function effective(r: IssueMarkFields, atOwner = ''): EffIssue {
-  const aiHandler = has(r.override_handler) ? String(r.override_handler) : r.handler_user_id
-  const atAssigned = !has(r.override_handler) && !r.handler_user_id && !!atOwner
-  const handler = atAssigned ? atOwner : aiHandler
+  // 完全以 AI 的判断为准（2026-12-02 起去掉了主管修改；以前改过的记录留在 wg_issue_marks 里，不再生效）
+  const atAssigned = !r.handler_user_id && !!atOwner
+  const handler = atAssigned ? atOwner : r.handler_user_id
   const ai = Number(r.difficulty_ai) || 1
-  const handedFrom = handler ? (has(r.override_handed_from) ? String(r.override_handed_from) : r.handed_from || '') : ''
-  const hoRaw = has(r.override_handover) ? String(r.override_handover) : r.handover || ''
+  const handedFrom = handler ? r.handed_from || '' : ''
+  const hoRaw = r.handover || ''
   return {
     handler,
     atAssigned,
-    status: r.override_status || r.status,
-    ignoredOff: has(r.override_ignored) && !Number(r.override_ignored),
-    difficulty: has(r.difficulty) ? Number(r.difficulty) : ai,
+    status: r.status,
+    ignoredOff: false,
+    difficulty: ai,
     difficultyAi: ai,
-    difficultyMarked: has(r.difficulty),
+    difficultyMarked: false,
     handedFrom: handedFrom && handedFrom !== handler ? handedFrom : '',
     handover: handedFrom && handedFrom !== handler ? (['full', 'part', 'none'].includes(hoRaw) ? hoRaw : 'none') : '',
-    upstream: has(r.override_upstream) ? !!Number(r.override_upstream) : !!Number(r.upstream)
+    upstream: !!Number(r.upstream)
   }
 }
 
@@ -255,7 +253,7 @@ async function refresh(dept: Department): Promise<{ upserted: number; removed: n
   const memberOf = new Map(staff.map((s) => [s.user_id, Number(s.sys_user_id)]))
   const ctx = await metricsCtx()
   // 我方没人回复的问题：找问题里被 @ 的本部门的人
-  const noHandler = issues.filter((r) => !has(r.override_handler) && !r.handler_user_id)
+  const noHandler = issues.filter((r) => !r.handler_user_id)
   const atIds = [...new Set(noHandler.flatMap((r) => json<string[]>(r.message_ids, [])))]
   const atMsgs = new Map<string, { at_list: unknown; send_time: number }>()
   for (let i = 0; i < atIds.length; i += 1000) {
@@ -269,13 +267,13 @@ async function refresh(dept: Department): Promise<{ upserted: number; removed: n
 
   const want = new Map<string, { r: Row; e: EffIssue; sysUserId: number; handedFromSys: number; msgIds: string[]; sig: string }>()
   for (const r of issues) {
-    const e = effective(r, !has(r.override_handler) && !r.handler_user_id ? atOwnerOf(r) : '')
+    const e = effective(r, !r.handler_user_id ? atOwnerOf(r) : '')
     // 处理人（自己回复的，或者被 @ 了的）是本部门成员的，挂到他名下
     const sysUserId = e.handler ? memberOf.get(e.handler) || 0 : 0
     if (!sysUserId) continue
     const handedFromSys = e.handedFrom ? memberOf.get(e.handedFrom) || 0 : 0
     const msgIds = json<string[]>(r.message_ids, [])
-    const sig = sha(JSON.stringify(['m10', r.day >= recent ? hour : 0, r.id, e, sysUserId, handedFromSys, r.summary, r.room_name, msgIds, Number(r.first_customer_at), Number(r.resolved_at)]))
+    const sig = sha(JSON.stringify(['m11', r.day >= recent ? hour : 0, r.id, e, sysUserId, handedFromSys, r.summary, r.room_name, msgIds, Number(r.first_customer_at), Number(r.resolved_at)]))
     want.set(issueSessionId(dept.id, r.room_id, r.anchor_msg_id), { r, e, sysUserId, handedFromSys: handedFromSys === sysUserId ? 0 : handedFromSys, msgIds, sig })
   }
 

@@ -72,7 +72,7 @@ const toView = (r: SessionDbRow): Record<string, unknown> => ({
   aiTotal: r.sc_total == null ? null : Number(r.sc_total),
   aiGrade: r.sc_grade || '',
   aiReviewed: !!r.sc_reviewed,
-  /** 对公群（source = 'wg'）：AI 整理的群问题编号、状态（按主管改过的）、摘要 */
+  /** 对公群（source = 'wg'）：AI 整理的群问题编号、状态、摘要 */
   issueId: Number(r.issue_id || 0),
   issueStatus: r.issue_status || '',
   issueSummary: r.issue_summary || '',
