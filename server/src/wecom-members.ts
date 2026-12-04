@@ -3,7 +3,7 @@
  *
  * - 候选人：本部门算进来的群（按「设置 → 对公群 → 群筛选」）里的员工（归档服务的群成员快照：是员工、还在群里），
  *   加上已经勾过的人（就算现在不在这些群里了，也能取消）
- * - 勾上 = 建一个成员（project_id = 'wecom:部门代码'，sys_user_id 是平台生成的负数，名字 = 群昵称去掉部门前缀），
+ * - 勾上 = 建一个成员（project_id = 'wecom:部门代码'，sys_user_id 由平台生成：从 WECOM_ID_BASE 往上加，名字 = 群昵称去掉部门前缀），
  *   同时把这个企业微信账号手动挂到他名下（wg_staff.manual = 1，别的部门同步时的自动匹配不会改掉）
  * - 取消 = 删掉这个成员，挂靠恢复成「没挂上」
  * - 已经被手动挂到别的部门成员名下的人不能勾（要先到那个部门的「员工挂靠」里改掉）；自动匹配挂上的可以勾，以这里为准
@@ -17,6 +17,13 @@ import { getGroupConfig, roomCounted } from './group/config'
 import { fetchGroupMembers, fetchGroups, fetchStaff } from './services/archive'
 import { wecomProjectId } from './members'
 import { stripDept } from './group/sync'
+
+/**
+ * 勾选成员的 sys_user_id 从这里往上加：必须是正数（平台很多地方用 sys_user_id > 0 判断「挂上了成员」），
+ * 又远大于 SaleSmartly 的成员 ID（2026-12 是 119 万 ~ 134 万），不会撞；在 JS 安全整数范围内。
+ * 2026-12-04 第一版用的负数，会话记录、群问题都认不出来，启动时 db.ts 会把负数换成这个范围
+ */
+export const WECOM_ID_BASE = 9_000_000_000_000
 
 export interface WecomCandidate {
   userId: string
@@ -137,7 +144,9 @@ export async function setWecomMember(dept: Department, userId: string, on: boole
     nickname = a.nickname || userId
   }
   const name = (stripDept(nickname) || nickname).slice(0, 128)
-  const [{ id }] = await query<{ id: number }>('SELECT LEAST(COALESCE(MIN(sys_user_id), 0), 0) - 1 AS id FROM members')
+  const [{ id }] = await query<{ id: number }>(
+    "SELECT GREATEST(COALESCE(MAX(sys_user_id), 0), ?) + 1 AS id FROM members WHERE project_id LIKE 'wecom:%'", [WECOM_ID_BASE]
+  )
   const t = now()
   await execute(
     `INSERT INTO members (project_id, sys_user_id, nickname, email, group_names, department_id, first_seen_at, last_seen_at, updated_at, updated_by)

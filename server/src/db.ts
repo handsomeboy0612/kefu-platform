@@ -114,7 +114,7 @@ const SCHEMA: string[] = [
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
   // 客服成员：从 SaleSmartly 项目拉下来，按 (项目, sys_user_id) 唯一。
-  // 没有在线客服的部门（渠道事业部）：管理员勾选企业微信员工，project_id = 'wecom:部门代码'，sys_user_id 是平台生成的负数（不会和 SaleSmartly 撞）
+  // 没有在线客服的部门（渠道事业部）：管理员勾选企业微信员工，project_id = 'wecom:部门代码'，sys_user_id 由平台生成（9e12 起的正数，不会和 SaleSmartly 撞）
   // 一个人只属于一个部门；班次 NULL = 按 SaleSmartly 分组名自动判断；active=0 = 已不在项目里（离职 / 移出）
   `CREATE TABLE IF NOT EXISTS members (
     id             INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
@@ -495,4 +495,13 @@ export async function ensureSchema(): Promise<void> {
     )
     if (row && row.c !== 'utf8mb4_unicode_ci') await execute(`ALTER TABLE ${t} CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`)
   }
+  // 勾选成员（渠道事业部）第一版的 sys_user_id 是负数，平台很多地方按 > 0 认「挂上了成员」，会话记录、群问题都认不出来；
+  // 换成 9e12 + |原值|（见 wecom-members.ts 的 WECOM_ID_BASE）。先改引用它的表，最后改成员表；只动负数，可重复执行
+  const W = "LIKE 'wecom:%'"
+  const BASE = 9_000_000_000_000
+  await execute(`UPDATE wg_staff w JOIN members m ON m.sys_user_id = w.sys_user_id AND m.project_id ${W} SET w.sys_user_id = ? - w.sys_user_id WHERE w.sys_user_id < 0`, [BASE])
+  await execute(`UPDATE ss_sessions SET sys_user_id = ? - sys_user_id WHERE project_id ${W} AND sys_user_id < 0`, [BASE])
+  await execute(`UPDATE ss_sessions SET issue_handed_from_sys = ? - issue_handed_from_sys WHERE project_id ${W} AND issue_handed_from_sys < 0`, [BASE])
+  const fixed = await execute(`UPDATE members SET sys_user_id = ? - sys_user_id WHERE project_id ${W} AND sys_user_id < 0`, [BASE])
+  if (fixed.affectedRows) console.log(`[db] ${fixed.affectedRows} 个勾选成员的编号从负数换成正数`)
 }
