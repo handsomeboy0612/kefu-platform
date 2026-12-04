@@ -5,6 +5,7 @@
  *   salesmartly  SaleSmartly 项目 ID、API Token、是否写回标签
  *   ai           AI 接口地址、API Key、模型
  *   archive      企业微信群聊归档服务地址、API Key（只有开了对公群的部门有）
+ *   ops          运维平台（工单中心）的 MCP 地址、访问凭证、部门名（技术支持部第三项 · 工单处理用）
  */
 import { execute, now, query } from './db'
 import { listDepartments, type Department } from './auth'
@@ -27,10 +28,18 @@ export interface ArchiveSettings {
   apiKey: string
 }
 
+/** 运维平台 MCP：只用它的只读 SQL 查已关工单；department = 运维平台用户表里的部门名，按名字对上本部门成员 */
+export interface OpsSettings {
+  mcpUrl: string
+  token: string
+  department: string
+}
+
 export interface DeptSettings {
   salesmartly: SalesmartlySettings
   ai: AISettings
   archive: ArchiveSettings
+  ops: OpsSettings
 }
 
 export type DeptSection = keyof DeptSettings
@@ -39,14 +48,16 @@ export const DEPT_DEFAULTS: DeptSettings = {
   salesmartly: { projectId: '', apiToken: '', writeBackTags: false },
   ai: { apiBase: 'https://yunwu.ai/v1', apiKey: '', model: 'gpt-5.2' },
   // 归档服务和平台装在同一台机器上
-  archive: { serverUrl: 'http://127.0.0.1:8091', apiKey: '' }
+  archive: { serverUrl: 'http://127.0.0.1:8091', apiKey: '' },
+  ops: { mcpUrl: 'https://channel.yunwu.ai/mcp', token: '', department: '技术支持部' }
 }
 
 /** 各节里属于密钥的字段：接口返回时打码，保存时留空表示不修改 */
 export const SECRET_FIELDS: Record<DeptSection, string[]> = {
   salesmartly: ['apiToken'],
   ai: ['apiKey'],
-  archive: ['apiKey']
+  archive: ['apiKey'],
+  ops: ['token']
 }
 
 export const isDeptSection = (s: unknown): s is DeptSection =>
@@ -73,9 +84,12 @@ async function readRaw(key: string): Promise<{ value: unknown; meta: SettingMeta
 
 const keyOf = (deptCode: string, section: DeptSection): string => `dept:${deptCode}:${section}`
 
-/** 这个部门有哪些设置项：群聊归档只有开了对公群的部门才有 */
+/** 这个部门有哪些设置项：群聊归档只有开了对公群的部门才有；运维平台只有按技术支持部标准考核（有第三项）的部门有 */
 export function sectionsFor(dept: Department): DeptSection[] {
-  return dept.groupChat ? ['salesmartly', 'ai', 'archive'] : ['salesmartly', 'ai']
+  const out: DeptSection[] = ['salesmartly', 'ai']
+  if (dept.groupChat) out.push('archive')
+  if (dept.kpiTemplate === 'tech') out.push('ops')
+  return out
 }
 
 /** 读部门的一项设置，缺的字段用默认值补上 */
@@ -154,6 +168,9 @@ export function mergeSettingInput<K extends DeptSection>(
   // 地址统一去掉末尾斜杠
   if ('serverUrl' in out) out.serverUrl = String(out.serverUrl).replace(/\/+$/, '')
   if ('apiBase' in out) out.apiBase = String(out.apiBase).replace(/\/+$/, '')
+  if ('mcpUrl' in out) out.mcpUrl = String(out.mcpUrl).replace(/\/+$/, '')
+  // 凭证常被连着「Bearer 」一起粘进来
+  if (section === 'ops' && typeof out.token === 'string') out.token = out.token.replace(/^Bearer\s+/i, '').trim()
   return out as unknown as DeptSettings[K]
 }
 
@@ -183,6 +200,10 @@ export function isSectionConfigured(section: DeptSection, v: DeptSettings[DeptSe
     case 'archive': {
       const s = v as ArchiveSettings
       return !!(s.serverUrl && s.apiKey)
+    }
+    case 'ops': {
+      const s = v as OpsSettings
+      return !!(s.mcpUrl && s.token && s.department)
     }
   }
 }

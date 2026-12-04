@@ -70,7 +70,7 @@ export interface AiIssue {
   handler_id: string
   handler_reason: string
   helper_ids: string[]
-  status: 'resolved' | 'unresolved' | 'unknown'
+  status: 'resolved' | 'unresolved' | 'ticketed' | 'unknown'
   resolved_msg_id: string
   evidence: string
   /** 交接前的处理人（企微 user_id），没有交接是 '' */
@@ -136,7 +136,8 @@ async function carriedIssues(deptId: number, roomId: string, day: string): Promi
     [deptId, roomId, from, day]
   )
   const since = dayStart(day) - 86400
-  return rows.filter((r) => r.status !== 'resolved' || Number(r.resolved_at) >= since)
+  // 已转工单的和已解决一样：只带刚转不久的（客户回来问进度能接上）
+  return rows.filter((r) => (r.status !== 'resolved' && r.status !== 'ticketed') || Number(r.resolved_at) >= since)
 }
 
 const staffName = (m: Msg, nicks: Map<string, string>): string => nicks.get(m.sender_id) || m.sender_name || m.sender_id
@@ -172,7 +173,7 @@ async function buildInput(deptId: number, roomId: string, roomName: string, day:
     for (const m of last) if (m.is_staff && m.sender_id) staffIds.add(m.sender_id)
     if (c.handler_user_id) staffIds.add(c.handler_user_id)
     const who = c.handler_user_id ? `${nicks.get(c.handler_user_id) || c.handler_user_id}（ID: ${c.handler_user_id}）` : '没人处理'
-    oldParts.push(`### 旧问题 #${c.id}（${c.day} 开始，现在${c.status === 'resolved' ? '已解决' : c.status === 'unresolved' ? '未解决' : '判断不了'}，处理人：${who}）：${c.summary}\n${last.map((m) => line(m, nicks)).join('\n')}`)
+    oldParts.push(`### 旧问题 #${c.id}（${c.day} 开始，现在${c.status === 'resolved' ? '已解决' : c.status === 'ticketed' ? '已转工单' : c.status === 'unresolved' ? '未解决' : '判断不了'}，处理人：${who}）：${c.summary}\n${last.map((m) => line(m, nicks)).join('\n')}`)
   }
   const staffList = [...staffIds].map((id) => `- ${nicks.get(id) || id}（ID: ${id}）`).join('\n')
   const text = [
@@ -209,7 +210,7 @@ function validate(raw: unknown, b: Built): { issues: AiIssue[] } | { error: stri
     for (const id of ids) used.add(id)
     if (ref !== 'new' && !oldIds.has(ref)) return { error: `${tag} 接回的旧问题编号 ${ref} 不存在` }
     const status = String(x.status)
-    if (!['resolved', 'unresolved', 'unknown'].includes(status)) return { error: `${tag} 的状态 ${status} 不对` }
+    if (!['resolved', 'unresolved', 'ticketed', 'unknown'].includes(status)) return { error: `${tag} 的状态 ${status} 不对` }
     const msgs = ids.map((id) => byId.get(id)!)
     // 处理人得是员工，并且在这个问题里说过话、被 @ 过，或者是接回的旧问题；对不上就当 AI 没判出处理人（不让整个群这一天都失败）
     let handler = String(x.handler_id || '')
@@ -219,7 +220,7 @@ function validate(raw: unknown, b: Built): { issues: AiIssue[] } | { error: stri
       const inOld = ref !== 'new'
       if (!b.staffIds.has(handler) || (!spoke && !atted && !inOld)) handler = ''
     }
-    const resolvedId = clean(x.resolved_msg_id)
+    let resolvedId = clean(x.resolved_msg_id)
     if (status === 'resolved') {
       if (!resolvedId || !ids.includes(resolvedId)) return { error: `${tag} 判为已解决，但解决消息 ${resolvedId || '（空）'} 不在这个问题的消息里` }
     }
@@ -228,6 +229,11 @@ function validate(raw: unknown, b: Built): { issues: AiIssue[] } | { error: stri
       if (!evidence) return { error: `${tag} 没有给依据原话` }
       const ne = norm(evidence)
       if (!msgs.some((m) => norm(m.content).includes(ne))) return { error: `${tag} 的依据原话「${evidence.slice(0, 30)}」在消息里找不到` }
+    }
+    // 已转工单：告诉客户建单的那条没填对，就用依据原话所在的消息（不让整个群这一天失败）
+    if (status === 'ticketed' && (!resolvedId || !ids.includes(resolvedId))) {
+      const ne = norm(evidence)
+      resolvedId = msgs.find((m) => ne && norm(m.content).includes(ne))?.msg_id || ''
     }
     // 交接：前一处理人得是员工、和处理人不同；交接情况不对按「没交接」
     let handedFrom = handler ? String(x.handed_from_id || '').trim() : ''
@@ -262,7 +268,7 @@ function validate(raw: unknown, b: Built): { issues: AiIssue[] } | { error: stri
       handler_reason: String(x.handler_reason || '').slice(0, 500),
       helper_ids: (Array.isArray(x.helper_ids) ? x.helper_ids : []).map(String).filter((h) => b.staffIds.has(h) && h !== handler),
       status: status as AiIssue['status'],
-      resolved_msg_id: status === 'resolved' ? resolvedId : '',
+      resolved_msg_id: status === 'resolved' || status === 'ticketed' ? resolvedId : '',
       evidence,
       handed_from_id: handedFrom,
       handover,

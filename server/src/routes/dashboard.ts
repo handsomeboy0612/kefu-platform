@@ -47,7 +47,7 @@ async function groupBlock(dept: Department, projectId: string, begin: number, en
         a.issues++
         if (t.status === 'resolved') a.resolved++
         else if (t.status === 'unresolved') a.unresolved++
-        else if (t.status === 'handed' || t.status === 'handed_part') a.handed++
+        else if (t.status === 'handed' || t.status === 'handed_part' || t.status === 'ticketed') a.handed++
         else a.unknown++
         if (t.firstSec != null) a.first.push(t.firstSec)
         if (t.status === 'resolved' && t.resolveSec != null) a.resolve.push(t.resolveSec)

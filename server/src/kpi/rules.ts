@@ -1,8 +1,8 @@
 /**
  * 两套考核规则（从桌面版原样搬过来）：
  * - cs：客服部（桌面版 main 分支）—— 接待量 / 回复率 / 满意度 / 响应速度 / AI 质量五项，通宵班专用公式
- * - tech：技术支持部（桌面版 feat/sessions-total-count，2026-11-11 标准）——
- *   总 KPI = 第一项·客服接待 × 45% + 第二项·对公群技术售后 × 45% + 主管评分（0~10）
+ * - tech：技术支持部（2026-11-26 标准）——
+ *   总 KPI = 第一项·客服接待 × 35% + 第二项·对公群技术售后 × 35% + 第三项·工单处理 × 10% + 主管评分（0~20）
  * 规则存在 settings 表 dept:<code>:kpiRules，读的时候按默认值逐节补齐（和桌面版一样）。
  */
 import { execute, now, query } from '../db'
@@ -71,10 +71,19 @@ export interface VolumeCurve { avgPercent: number; fullRatio: number; floorAtAvg
 /** 三点曲线：≥ full 满分，= mid 得 midPercent%，≤ zero 得 0，之间线性 */
 export interface RateCurve { full: number; mid: number; midPercent: number; zero: number }
 
+/** 技术支持部规则的版本：2 = 2026-11-26 标准（三大项 + 主管评分 20 分 + 绩效工资系数）；旧版存的规则读的时候按新版默认补齐 */
+export const TECH_RULES_VERSION = 2
+
 export interface TechRules {
+  version: number
   /** 过渡期：AI 质量无数据时分值加给接待量 / 满意度 / 响应；评价不足 minReviews 条用团队均分 */
   transition: boolean
-  total: { part1Weight: number; part2Weight: number; supervisorMax: number; supervisorDefault: number }
+  /** 总 KPI = 第一项 × part1Weight% + 第二项 × part2Weight% + 第三项 × part3Weight% + 主管评分（满分 supervisorMax）；四者合计 100 */
+  total: { part1Weight: number; part2Weight: number; part3Weight: number; supervisorMax: number }
+  /** 第一项、第二项整项没数据（当班有值守但本期没接待 / 没群问题，如通宵班）按 score 分计，权重不挪 */
+  noData: { score: number }
+  /** 样本过少：第一项接待少于 p1MinSessions 次、第二项群问题少于 p2MinIssues 个，该项最高按 cap 分计（扣分在之后扣） */
+  smallSample: { p1MinSessions: number; p2MinIssues: number; cap: number }
   part1: {
     weights: { sessions: number; firstResp: number; avgResp: number; satisfaction: number; aiQuality: number; replyRate: number }
     sessions: { dayEvening: VolumeCurve; night: VolumeCurve }
@@ -107,17 +116,40 @@ export interface TechRules {
      * 问题闭环率 = 各问题计分之和 ÷ 问题数（判断不了的确认前不算）：自己解决 1，没解决但交接完整 handedFull，
      * 交接不完整 handedPart，没交接 0。points：闭环率达到 rate% 得该项分值的 percent%，点之间线性，低于最后一点按最后一点
      */
-    closureRule: { handedFull: number; handedPart: number; points: Array<{ rate: number; percent: number }> }
+    /** ticketed：群里的问题转成运维平台工单、并告诉了客户（建单视为有效交接，后续处理算第三项） */
+    closureRule: { handedFull: number; handedPart: number; ticketed: number; points: Array<{ rate: number; percent: number }> }
     satisfaction: { complaint: number; mild: number; praise: number; praiseCap: number }
-    deduction: { ignored1h: number; ignored2h: number; handoverMiss: number; wrongInfo: number; violation: number; cap: number }
+    /** missedTicket：群里的问题应该建工单却没建，导致问题遗漏 */
+    deduction: { ignored1h: number; ignored2h: number; handoverMiss: number; wrongInfo: number; violation: number; missedTicket: number; cap: number }
   }
-  grades: GradeRule[]
-  star: { partMin: number; totalMin: number }
+  /**
+   * 第三项 · 工单处理（运维平台工单中心，按关单时间落在考核时段里的已关工单，日常单、取消后强制关闭的不算）。
+   * 处理量按优先级 × 客群加权（客户问题 ×customer），和团队平均比；SLA 达成率、一次验收通过率按比例直接计分。
+   * 工单数：0 张第三项不计分、权重平均分给第一项和第二项；1 ~ lowMax 张最高按 lowCap 分计（扣分在之后扣）
+   */
+  part3: {
+    weights: { volume: number; sla: number; firstPass: number }
+    priority: { P0: number; P1: number; P2: number; P3: number }
+    customer: number
+    volume: VolumeCurve
+    tickets: { lowMax: number; lowCap: number }
+    /** overdueNoUpdate：超过 SLA 且期间处理人没有任何进度更新（只写「处理中」不算）；delayLoss：P0 / P1 延误造成客户损失或投诉；evasive：为规避考核随意转交、取消 */
+    deduction: { overdueNoUpdate: number; delayLoss: number; evasive: number; cap: number }
+  }
+  /** 主管评分 = 出勤与守纪（按考勤，满分 attendanceMax）+ 协作与工作表现（基准 collabDefault，同一主管给团队打的平均分不超过 collabAvgMax） */
+  supervisor: { attendanceMax: number; attendanceDefault: number; collabMax: number; collabDefault: number; collabAvgMax: number }
+  /** 绩效工资系数：按总 KPI 从高到低匹配（min 分以上得 percent%）；违规话术 / 泄露信息当月最高 violationMax% */
+  coefficient: { tiers: Array<{ min: number; percent: number }>; violationMax: number }
+  /** 卓越之星门槛：总分 ≥ totalMin；三大项各 ≥ partMin（第三项没工单的不看）；协作与工作表现 ≥ collabMin；主管提名；当月没有有效投诉、没有违规 */
+  star: { partMin: number; totalMin: number; collabMin: number }
 }
 
 export const TECH_DEFAULT_RULES: TechRules = {
+  version: TECH_RULES_VERSION,
   transition: true,
-  total: { part1Weight: 45, part2Weight: 45, supervisorMax: 10, supervisorDefault: 7 },
+  total: { part1Weight: 35, part2Weight: 35, part3Weight: 10, supervisorMax: 20 },
+  noData: { score: 80 },
+  smallSample: { p1MinSessions: 10, p2MinIssues: 3, cap: 85 },
   part1: {
     weights: { sessions: 35, firstResp: 10, avgResp: 15, satisfaction: 20, aiQuality: 15, replyRate: 5 },
     sessions: {
@@ -165,25 +197,43 @@ export const TECH_DEFAULT_RULES: TechRules = {
     difficulty: { normal: 1.5, hard: 2 },
     timeliness: { fullSec: 3600, syncSec: 3600, syncedPercent: 70, upstreamPercent: 100 },
     closureRule: {
-      handedFull: 0.8, handedPart: 0.4,
+      handedFull: 0.8, handedPart: 0.4, ticketed: 0.8,
       points: [{ rate: 95, percent: 100 }, { rate: 90, percent: 80 }, { rate: 80, percent: 50 }, { rate: 70, percent: 0 }]
     },
     satisfaction: { complaint: 5, mild: 2, praise: 1, praiseCap: 3 },
-    deduction: { ignored1h: 3, ignored2h: 5, handoverMiss: 3, wrongInfo: 10, violation: 10, cap: 15 }
+    deduction: { ignored1h: 3, ignored2h: 5, handoverMiss: 3, wrongInfo: 10, violation: 10, missedTicket: 3, cap: 15 }
   },
-  grades: [
-    { label: 'S', min: 95, coeff: 1.2 },
-    { label: 'A', min: 85, coeff: 1.0 },
-    { label: 'B', min: 70, coeff: 0.9 },
-    { label: 'C', min: 0, coeff: 0.8 }
-  ],
-  star: { partMin: 80, totalMin: 90 }
+  part3: {
+    weights: { volume: 40, sla: 40, firstPass: 20 },
+    priority: { P0: 3, P1: 2, P2: 1, P3: 0.5 },
+    customer: 1.2,
+    volume: { avgPercent: 80, fullRatio: 1.3, floorAtAvg: false, bonusTiers: [] },
+    tickets: { lowMax: 3, lowCap: 80 },
+    deduction: { overdueNoUpdate: 3, delayLoss: 5, evasive: 3, cap: 10 }
+  },
+  supervisor: { attendanceMax: 10, attendanceDefault: 10, collabMax: 10, collabDefault: 6, collabAvgMax: 7 },
+  // 标准只写了「85 分以上 100%，低于 85 逐档下调、每档差 5%，以月度考核表为准」；默认按每 5 分一档，主管可以按考核表改
+  coefficient: {
+    tiers: [
+      { min: 85, percent: 100 }, { min: 80, percent: 95 }, { min: 75, percent: 90 }, { min: 70, percent: 85 },
+      { min: 65, percent: 80 }, { min: 60, percent: 75 }, { min: 0, percent: 70 }
+    ],
+    violationMax: 90
+  },
+  star: { partMin: 80, totalMin: 90, collabMin: 9 }
 }
 
-/** 技术支持部每月人工录入（按 sys_user_id）：主管评分 + 两大项的投诉 / 扣分 */
+/**
+ * 技术支持部每月人工录入（按 sys_user_id）：主管评分（出勤与守纪 + 协作与工作表现）、卓越之星提名 + 三大项里群外 / 系统判断不了的扣分。
+ * supervisorScore 是 2026-11-26 标准以前的 10 分制主管评分，新规则不再用。
+ */
 export interface ManualEntry {
-  supervisorScore?: number
+  attendanceScore?: number
+  collabScore?: number
   supervisorNote?: string
+  starNominated?: boolean
+  /** @deprecated 旧标准的主管评分（10 分制） */
+  supervisorScore?: number
   p1Complaints?: number
   p1UnresolvedBad?: number
   p1Violation?: boolean
@@ -194,7 +244,11 @@ export interface ManualEntry {
   p2Ignored2h?: number
   p2HandoverMiss?: number
   p2WrongInfo?: number
+  p2MissedTicket?: number
   p2Violation?: boolean
+  p3OverdueNoUpdate?: number
+  p3DelayLoss?: number
+  p3Evasive?: number
 }
 
 // ─── 读写 ──────────────────────────────────────────────
@@ -243,9 +297,15 @@ function mergeTech(raw: Obj): TechRules {
   const curve = (v: Partial<VolumeCurve> | undefined, d: VolumeCurve): VolumeCurve => ({ ...d, ...(v || {}), bonusTiers: v?.bonusTiers ?? d.bonusTiers })
   const p1 = r.part1
   const p2 = r.part2
+  // 旧版（2026-11-11 标准）存的规则：总分构成、主管评分、等级 / 系数、卓越之星这几块按新版默认，各小项的设置照旧保留
+  const cur = r.version === TECH_RULES_VERSION
+  const p3 = (cur && isObj(r.part3) ? r.part3 : {}) as Partial<TechRules['part3']>
   return {
+    version: TECH_RULES_VERSION,
     transition: r.transition ?? D.transition,
-    total: { ...D.total, ...(r.total || {}) },
+    total: cur ? { ...D.total, ...(r.total || {}) } : D.total,
+    noData: { ...D.noData, ...(r.noData || {}) },
+    smallSample: { ...D.smallSample, ...(r.smallSample || {}) },
     part1: {
       weights: { ...D.part1.weights, ...(p1.weights || {}) },
       sessions: { dayEvening: curve(p1.sessions?.dayEvening, D.part1.sessions.dayEvening), night: curve(p1.sessions?.night, D.part1.sessions.night) },
@@ -275,8 +335,19 @@ function mergeTech(raw: Obj): TechRules {
       satisfaction: { ...D.part2.satisfaction, ...(p2.satisfaction || {}) },
       deduction: { ...D.part2.deduction, ...(p2.deduction || {}) }
     },
-    grades: arr(r.grades, D.grades),
-    star: { ...D.star, ...(r.star || {}) }
+    part3: {
+      weights: { ...D.part3.weights, ...(p3.weights || {}) },
+      priority: { ...D.part3.priority, ...(p3.priority || {}) },
+      customer: p3.customer ?? D.part3.customer,
+      volume: { ...curve(p3.volume, D.part3.volume), bonusTiers: Array.isArray(p3.volume?.bonusTiers) ? p3.volume!.bonusTiers : D.part3.volume.bonusTiers },
+      tickets: { ...D.part3.tickets, ...(p3.tickets || {}) },
+      deduction: { ...D.part3.deduction, ...(p3.deduction || {}) }
+    },
+    supervisor: cur ? { ...D.supervisor, ...(r.supervisor || {}) } : D.supervisor,
+    coefficient: cur && isObj(r.coefficient)
+      ? { tiers: arr(r.coefficient.tiers, D.coefficient.tiers), violationMax: r.coefficient.violationMax ?? D.coefficient.violationMax }
+      : D.coefficient,
+    star: cur ? { ...D.star, ...(r.star || {}) } : D.star
   }
 }
 
@@ -321,11 +392,19 @@ export function normalizeRules(dept: Department, input: unknown): AnyRules {
     const r = mergeTech(input)
     if (r === TECH_DEFAULT_RULES && (!isObj(input.part1) || !isObj(input.part2))) throw new Error('规则格式不对：缺少第一项 / 第二项')
     const t = r.total
-    if (t.part1Weight + t.part2Weight + t.supervisorMax !== 100) throw new Error(`第一项 + 第二项 + 主管评分要等于 100（现在是 ${t.part1Weight + t.part2Weight + t.supervisorMax}）`)
+    const totalSum = t.part1Weight + t.part2Weight + t.part3Weight + t.supervisorMax
+    if (Math.abs(totalSum - 100) > 0.01) throw new Error(`第一项 + 第二项 + 第三项 + 主管评分要等于 100（现在是 ${totalSum}）`)
+    const sv = r.supervisor
+    if (Math.abs(sv.attendanceMax + sv.collabMax - t.supervisorMax) > 0.01) throw new Error(`出勤与守纪满分 + 协作与工作表现满分要等于主管评分满分 ${t.supervisorMax}（现在是 ${sv.attendanceMax + sv.collabMax}）`)
+    if (sv.attendanceDefault > sv.attendanceMax || sv.collabDefault > sv.collabMax) throw new Error('主管评分的默认分不能超过满分')
     const s1 = Object.values(r.part1.weights).reduce((a, b) => a + b, 0)
     const s2 = Object.values(r.part2.weights).reduce((a, b) => a + b, 0)
+    const s3 = Object.values(r.part3.weights).reduce((a, b) => a + b, 0)
     if (Math.abs(s1 - 100) > 0.01) throw new Error(`第一项各小项分值合计要等于 100（现在是 ${s1}）`)
     if (Math.abs(s2 - 100) > 0.01) throw new Error(`第二项各小项分值合计要等于 100（现在是 ${s2}）`)
+    if (Math.abs(s3 - 100) > 0.01) throw new Error(`第三项各小项分值合计要等于 100（现在是 ${s3}）`)
+    if (!r.coefficient.tiers.length) throw new Error('绩效工资系数至少要有一档')
+    if (r.part3.volume.fullRatio <= 1) throw new Error('第三项：满分线要大于团队平均的 1 倍')
     const H = r.part2.holiday
     for (const m of H.mealBreaks) {
       if (!HM_RE.test(m.start) || !HM_RE.test(m.end) || m.start >= m.end) throw new Error(`吃饭时间要写成 HH:MM，开始早于结束（如 12:00 ~ 13:00），现在是「${m.start} ~ ${m.end}」`)

@@ -1,14 +1,18 @@
 /**
- * 技术支持部绩效计算（桌面版 feat/sessions-total-count 的 kpi-service 原样搬过来，去掉了企微存档并入）。
- * 总 KPI = 第一项·客服接待 × part1Weight% + 第二项·对公群技术售后 × part2Weight% + 主管评分。
+ * 技术支持部绩效计算（《技术支持部绩效考核标准》2026-11-26 版）。
+ * 总 KPI = 第一项·客服接待 × 35% + 第二项·对公群技术售后 × 35% + 第三项·工单处理 × 10% + 主管评分（出勤 10 + 协作 10）。
  * 某一小项没数据就不计分，大项得分 = 实际得分 ÷ 能考核小项的满分合计 × 100；加分扣分在折算后统一加减。
  *
- * 第二项（对公群）：按《技术支持部绩效考核标准》第三部分，按 AI 整理的群问题算（处理人、状态、难度都按 AI 判的）。
- * 没有对公群问题的人第二项不考核，总 KPI 按第一项折算。
+ * - 第一项、第二项整项没数据（当班有值守但本期没接待 / 没群问题，如通宵班）按 80 分计，权重不挪；
+ *   样本过少（接待少于 10 次 / 群问题少于 3 个）该项最高按 85 分计，扣分在之后扣。
+ * - 第三项按已关工单数分三档：0 张不计分，它的权重平均分给第一项和第二项；1 ~ 3 张最高按 80 分计（扣分在之后扣）；4 张及以上按实际。
+ * - 第二项按 AI 整理的群问题算（处理人、状态、难度都按 AI 判的）；第三项按运维平台的已关工单算（kpi/tickets.ts）。
+ * - 绩效工资系数按总 KPI 分档（85 分以上 100%），违规当月最高 90%；卓越之星要过门槛、主管提名。
  */
-import type { GradeRule, ManualEntry, RateCurve, ResponseTier, TechRules, VolumeCurve } from './rules'
+import type { ManualEntry, RateCurve, ResponseTier, TechRules, VolumeCurve } from './rules'
 import type { KpiInputs } from './inputs'
 import type { SsReportRow } from '../services/salesmartly'
+import type { TicketStats } from './tickets'
 
 const r1 = (n: number): number => Math.round(n * 10) / 10
 
@@ -16,12 +20,13 @@ const r1 = (n: number): number => Math.round(n * 10) / 10
 export interface KpiItem { score: number | null; full: number }
 
 export interface TechPart1 {
+  /** 这一项的得分（已经按样本过少封顶、扣过分） */
   score: number
   base: number
   bonus: number
   deduction: number
-  grade: string
-  coeff: number
+  /** 样本过少，按 smallSample.cap 封顶了 */
+  capped: boolean
   transitionApplied: boolean
   items: { sessions: KpiItem; firstResp: KpiItem; avgResp: KpiItem; satisfaction: KpiItem; aiQuality: KpiItem; replyRate: KpiItem }
   sessionCnt: number
@@ -50,8 +55,7 @@ export interface TechPart2 {
   bonus: number
   praise: number
   deduction: number
-  grade: string
-  coeff: number
+  capped: boolean
   items: { solved: KpiItem; firstResp: KpiItem; avgResp: KpiItem; timeliness: KpiItem; closure: KpiItem; satisfaction: KpiItem }
   /** 'ai' = 按群问题算（2026-11-26 以前生成的报表可能没有这个字段，是按时间切段算的） */
   source: 'ai'
@@ -66,6 +70,8 @@ export interface TechPart2 {
   unresolvedCnt: number
   /** 没解决但交接了（完整 / 不完整） */
   handedCnt: number
+  /** 转成运维平台工单、告诉了客户的（闭环按 0.8，后续算第三项） */
+  ticketedCnt: number
   unknownCnt: number
   /** 交接给别人、别人接着处理的问题数 */
   handedOutCnt: number
@@ -79,6 +85,31 @@ export interface TechPart2 {
   avgResolveSec: number | null
 }
 
+export interface TechPart3 {
+  score: number
+  base: number
+  deduction: number
+  /** 工单 1 ~ 3 张，最高按 lowCap 分计 */
+  capped: boolean
+  items: { volume: KpiItem; sla: KpiItem; firstPass: KpiItem }
+  /** 算到这个人头上的已关工单张数（转出的也算一张） */
+  ticketCnt: number
+  /** 优先级 × 客群 × 份数加权后的处理量 */
+  weightedCnt: number
+  teamAvgCnt: number
+  finalCnt: number
+  transferredOutCnt: number
+  slaMet: number
+  slaTotal: number
+  passCnt: number
+  submitCnt: number
+  byPriority: Record<string, number>
+  customerCnt: number
+  /** 超过 SLA 且期间没有进度更新的工单号（已经自动扣分） */
+  overdueNoUpdate: string[]
+  opsName: string
+}
+
 export interface TechKpiResult {
   sysUserId: number
   name: string
@@ -86,11 +117,28 @@ export interface TechKpiResult {
   isNight: boolean
   p1: TechPart1 | null
   p2: TechPart2 | null
+  p3: TechPart3 | null
+  /** 算进总分的各项得分：没数据的第一 / 二项按 noData 分；第三项没工单是 null */
+  p1Used: number
+  p2Used: number
+  p3Used: number | null
+  /** 这个人实际用的权重（第三项没工单时它的权重平均分给第一、二项） */
+  weights: { p1: number; p2: number; p3: number }
+  attendanceScore: number
+  collabScore: number
   supervisorScore: number
   supervisorNote: string
+  /** 出勤 / 协作都没录入，按默认 */
   supervisorDefaulted: boolean
   finalScore: number
+  /** 绩效工资系数（%）；violationCapped = 违规，按最高 violationMax% 封顶了 */
+  coeff: number
+  violationCapped: boolean
+  /** 过了卓越之星门槛（不含主管提名）；star = 过门槛 + 主管提名了 */
+  starEligible: boolean
   star: boolean
+  /** 没过门槛的原因 */
+  starMissing: string[]
   loginSec: number
   onlineSec: number
   busySec: number
@@ -199,6 +247,7 @@ export function closureValue(P: TechRules['part2'], status: string | undefined):
     case 'resolved': return 1
     case 'handed': return P.closureRule.handedFull
     case 'handed_part': return P.closureRule.handedPart
+    case 'ticketed': return P.closureRule.ticketed ?? 0.8
     case 'unresolved': return 0
     default: return null
   }
@@ -251,15 +300,6 @@ function scale(items: KpiItem[]): number {
   return (counted.reduce((s, i) => s + (i.score as number), 0) / full) * 100
 }
 
-/** 等级：S 需当月无有效投诉；违规当月不能评 S / A */
-function getGrade(score: number, grades: GradeRule[], complaints: number, violation: boolean): { grade: string; coeff: number } {
-  const sorted = [...grades].sort((a, b) => b.min - a.min)
-  const allowed = sorted.filter((g) => !(violation && (g.label === 'S' || g.label === 'A')) && !(complaints > 0 && g.label === 'S'))
-  for (const g of allowed) if (score >= g.min) return { grade: g.label, coeff: g.coeff }
-  const last = sorted[sorted.length - 1]
-  return { grade: last?.label || 'C', coeff: last?.coeff ?? 0.8 }
-}
-
 /** 团队平均：只算白班、晚班；没有白 / 晚班成员时退回排除通宵班的全员 */
 function teamAverage(entries: Array<[string, number]>): number {
   const de = entries.filter(([k]) => k === 'day' || k === 'evening')
@@ -270,7 +310,7 @@ function teamAverage(entries: Array<[string, number]>): number {
 const roundItem = (i: KpiItem): KpiItem => ({ full: r1(i.full), score: i.score === null ? null : r1(i.score) })
 
 function calcPart1(
-  r: SsReportRow, R: TechRules, m: ManualEntry, isNight: boolean,
+  r: SsReportRow, R: TechRules, m: ManualEntry, isNight: boolean, cap: number | null,
   x: {
     teamAvg: number
     star: { sum: number; cnt: number; deduct: number }
@@ -335,11 +375,13 @@ function calcPart1(
   const D = P.deduction
   const complaints = m.p1Complaints || 0
   const deduction = Math.min(D.cap, complaints * D.complaint + (m.p1UnresolvedBad || 0) * D.unresolvedBad + (m.p1Violation ? D.violation : 0))
-  const score = r1(Math.max(0, base + vol.bonus - deduction))
-  const g = getGrade(score, R.grades, complaints, !!m.p1Violation)
+  // 样本过少：最高按 cap 分计，扣分在之后扣
+  const pre = base + vol.bonus
+  const capped = cap !== null && pre > cap
+  const score = r1(Math.max(0, (capped ? cap! : pre) - deduction))
 
   return {
-    score, base: r1(base), bonus: vol.bonus, deduction, grade: g.grade, coeff: g.coeff, transitionApplied,
+    score, base: r1(base), bonus: vol.bonus, deduction, capped, transitionApplied,
     items: {
       sessions: roundItem(sessions), firstResp: roundItem(firstResp), avgResp: roundItem(avgResp),
       satisfaction: roundItem(satisfaction), aiQuality: roundItem(aiQuality), replyRate: roundItem(replyItem)
@@ -366,7 +408,7 @@ function calcPart1(
 /** 难度加权、按份数（交接各 0.5）算的问题数 */
 const weightedOf = (P: TechRules['part2'], threads: GroupThread[]): number => threads.reduce((s, t) => s + difficultyWeight(P, t.difficulty) * (t.share ?? 1), 0)
 
-function calcPart2(R: TechRules, m: ManualEntry, isNight: boolean, wg: GroupStats[string], teamAvg: number, fb: { complaint: number; mild: number; praise: number }): TechPart2 {
+function calcPart2(R: TechRules, m: ManualEntry, isNight: boolean, cap: number | null, wg: GroupStats[string], teamAvg: number, fb: { complaint: number; mild: number; praise: number }): TechPart2 {
   const P = R.part2
   const w = P.weights
   // own = 自己是处理人的问题；交接出去的那一份只算解决问题数和闭环率
@@ -390,7 +432,8 @@ function calcPart2(R: TechRules, m: ManualEntry, isNight: boolean, wg: GroupStat
   const resolvedCnt = cnt('resolved')
   const unresolvedCnt = cnt('unresolved')
   const handedCnt = cnt('handed') + cnt('handed_part')
-  const unknownCnt = threadCnt - resolvedCnt - unresolvedCnt - handedCnt
+  const ticketedCnt = cnt('ticketed')
+  const unknownCnt = threadCnt - resolvedCnt - unresolvedCnt - handedCnt - ticketedCnt
   const tps = own.map((t) => timelinessPct(P, t)).filter((x): x is number => x !== null)
   const timeliness: KpiItem = { full: w.timeliness, score: tps.length ? (tps.reduce((a, b) => a + b, 0) / tps.length / 100) * w.timeliness : null }
   const cvs = wg.threads.map((t) => closureValue(P, t.status)).filter((x): x is number => x !== null)
@@ -415,27 +458,76 @@ function calcPart2(R: TechRules, m: ManualEntry, isNight: boolean, wg: GroupStat
   const deduction = Math.min(
     D.cap,
     ((m.p2Ignored1h || 0) + autoIgnored1h) * D.ignored1h + ((m.p2Ignored2h || 0) + autoIgnored2h) * D.ignored2h +
-    ((m.p2HandoverMiss || 0) + autoHandoverMiss) * D.handoverMiss + (m.p2WrongInfo || 0) * D.wrongInfo + (m.p2Violation ? D.violation : 0)
+    ((m.p2HandoverMiss || 0) + autoHandoverMiss) * D.handoverMiss + (m.p2WrongInfo || 0) * D.wrongInfo +
+    (m.p2MissedTicket || 0) * (D.missedTicket ?? 3) + (m.p2Violation ? D.violation : 0)
   )
-  const score = r1(Math.max(0, base + vol.bonus + praise - deduction))
-  const g = getGrade(score, R.grades, complaints, !!m.p2Violation)
+  const pre = base + vol.bonus + praise
+  const capped = cap !== null && pre > cap
+  const score = r1(Math.max(0, (capped ? cap! : pre) - deduction))
   const mean = (xs: number[]): number | null => (xs.length ? Math.round(xs.reduce((a, b) => a + b, 0) / xs.length) : null)
   return {
-    score, base: r1(base), bonus: vol.bonus, praise, deduction, grade: g.grade, coeff: g.coeff,
+    score, base: r1(base), bonus: vol.bonus, praise, deduction, capped,
     items: { solved: roundItem(solved), firstResp: roundItem(firstResp), avgResp: roundItem(avgResp), timeliness: roundItem(timeliness), closure: roundItem(closure), satisfaction: roundItem(satisfaction) },
     source: 'ai', threadCnt, roomCnt: wg.roomCnt, teamAvgCnt: r1(teamAvg), avgFirstSec: mean(firsts), avgReplySec: mean(avgs),
-    weightedCnt: r1(weightedCnt), resolvedCnt, unresolvedCnt, handedCnt, unknownCnt, handedOutCnt: wg.threads.length - own.length, feedback: fb, autoIgnored1h, autoIgnored2h, autoHandoverMiss, closureRate: closureRate === null ? null : r1(closureRate), avgResolveSec: mean(resolveSecs)
+    weightedCnt: r1(weightedCnt), resolvedCnt, unresolvedCnt, handedCnt, ticketedCnt, unknownCnt, handedOutCnt: wg.threads.length - own.length, feedback: fb, autoIgnored1h, autoIgnored2h, autoHandoverMiss, closureRate: closureRate === null ? null : r1(closureRate), avgResolveSec: mean(resolveSecs)
   }
 }
 
-export function calcTech(R: TechRules, d: KpiInputs, manual: Record<string, ManualEntry>, group: GroupStats, feedback: GroupFeedback = {}): TechKpiResult[] {
-  // 大报表里没有、但有群会话的人补一行（第一项按无数据处理）
+type Tickets = TicketStats[string]['tickets']
+
+/** 第三项 · 工单处理：处理量（加权后和团队平均比）、SLA 达成率、一次验收通过率；工单 1 ~ lowMax 张最高按 lowCap 分计 */
+function calcPart3(R: TechRules, m: ManualEntry, tickets: Tickets, opsName: string, teamAvg: number): TechPart3 {
+  const P = R.part3
+  const w = P.weights
+  const weightedCnt = tickets.reduce((s, t) => s + t.weight, 0)
+  const vol = volumePct(weightedCnt, teamAvg, { ...P.volume, bonusTiers: [] })
+  const volume: KpiItem = { full: w.volume, score: (vol.pct / 100) * w.volume }
+  const finals = tickets.filter((t) => t.final)
+  const slaList = finals.filter((t) => t.slaMet !== null)
+  const slaMet = slaList.filter((t) => t.slaMet).length
+  const sla: KpiItem = { full: w.sla, score: slaList.length ? (slaMet / slaList.length) * w.sla : null }
+  const subs = finals.filter((t) => t.firstPass !== null)
+  const passCnt = subs.filter((t) => t.firstPass).length
+  const firstPass: KpiItem = { full: w.firstPass, score: subs.length ? (passCnt / subs.length) * w.firstPass : null }
+  const base = scale([volume, sla, firstPass])
+  const overdue = finals.filter((t) => t.overdueNoUpdate).map((t) => t.no)
+  const D = P.deduction
+  const deduction = Math.min(D.cap, (overdue.length + (m.p3OverdueNoUpdate || 0)) * D.overdueNoUpdate + (m.p3DelayLoss || 0) * D.delayLoss + (m.p3Evasive || 0) * D.evasive)
+  const ticketCnt = new Set(tickets.map((t) => t.no)).size
+  const capped = ticketCnt <= P.tickets.lowMax && base > P.tickets.lowCap
+  const byPriority: Record<string, number> = {}
+  for (const t of tickets) byPriority[t.priority] = (byPriority[t.priority] || 0) + 1
+  return {
+    score: r1(Math.max(0, (capped ? P.tickets.lowCap : base) - deduction)), base: r1(base), deduction, capped,
+    items: { volume: roundItem(volume), sla: roundItem(sla), firstPass: roundItem(firstPass) },
+    ticketCnt, weightedCnt: r1(weightedCnt), teamAvgCnt: r1(teamAvg), finalCnt: finals.length, transferredOutCnt: tickets.length - finals.length,
+    slaMet, slaTotal: slaList.length, passCnt, submitCnt: subs.length, byPriority, customerCnt: tickets.filter((t) => t.customer).length,
+    overdueNoUpdate: overdue, opsName
+  }
+}
+
+/** 绩效工资系数（%）：按总分从高到低匹配；违规当月最高 violationMax% */
+export function coefficientOf(R: TechRules, score: number, violation: boolean): { coeff: number; violationCapped: boolean } {
+  const tiers = [...R.coefficient.tiers].sort((a, b) => b.min - a.min)
+  const hit = tiers.find((t) => score >= t.min) ?? tiers[tiers.length - 1]
+  const c = hit?.percent ?? 100
+  if (violation && c > R.coefficient.violationMax) return { coeff: R.coefficient.violationMax, violationCapped: true }
+  return { coeff: c, violationCapped: false }
+}
+
+export function calcTech(
+  R: TechRules, d: KpiInputs, manual: Record<string, ManualEntry>, group: GroupStats, feedback: GroupFeedback = {}, tickets: TicketStats = {}
+): TechKpiResult[] {
+  // 大报表里没有、但有群问题或工单的人补一行（第一项按无数据处理）
   const ids = new Set(d.report.map((r) => r.sys_user_id))
-  const extra: SsReportRow[] = Object.entries(group)
-    .filter(([k]) => !ids.has(Number(k)))
-    .map(([k, v]) => ({ sys_user_id: Number(k), nickname: v.name, email: '', start_session_pv: 0, avg_fst_replay_time: 0, avg_replay_time: 0, is_invit_pv: 0, is_score_pv: 0, sum_score: 0, fst_reply_session_cnt: 0 }))
+  const extraIds = [...new Set([...Object.keys(group), ...Object.keys(tickets)])].filter((k) => !ids.has(Number(k)))
+  const extra: SsReportRow[] = extraIds.map((k) => ({
+    sys_user_id: Number(k), nickname: group[k]?.name || tickets[k]?.name || k, email: '', start_session_pv: 0, avg_fst_replay_time: 0, avg_replay_time: 0,
+    is_invit_pv: 0, is_score_pv: 0, sum_score: 0, fst_reply_session_cnt: 0
+  }))
   const groupCnt = (uid: number): number => group[String(uid)]?.threads.length || 0
-  const rows = [...d.report, ...extra].filter((r) => (r.start_session_pv || 0) + groupCnt(r.sys_user_id) > 0 && d.assessed.has(r.sys_user_id))
+  const ticketList = (uid: number): Tickets => tickets[String(uid)]?.tickets || []
+  const rows = [...d.report, ...extra].filter((r) => (r.start_session_pv || 0) + groupCnt(r.sys_user_id) + ticketList(r.sys_user_id).length > 0 && d.assessed.has(r.sys_user_id))
 
   const starOf = (r: SsReportRow): { sum: number; cnt: number; deduct: number } => {
     const ex = d.badExempt[String(r.sys_user_id)]
@@ -446,12 +538,17 @@ export function calcTech(R: TechRules, d: KpiInputs, manual: Record<string, Manu
 
   const p1Rows = rows.filter((r) => (r.start_session_pv || 0) > 0)
   const p2Rows = rows.filter((r) => groupCnt(r.sys_user_id) > 0)
+  const p3Rows = rows.filter((r) => ticketList(r.sys_user_id).length > 0)
   const teamAvg1 = teamAverage(p1Rows.map((r) => [d.shiftOf(r.sys_user_id), r.start_session_pv || 0]))
   // 团队平均：用难度加权后的问题数
   const weighted = (uid: number): number => weightedOf(R.part2, group[String(uid)]?.threads || [])
   const teamAvg2 = teamAverage(p2Rows.map((r) => [d.shiftOf(r.sys_user_id), weighted(r.sys_user_id)]))
+  // 第三项团队平均：本期有已关工单的人（不分班次）
+  const w3 = p3Rows.map((r) => ticketList(r.sys_user_id).reduce((s, t) => s + t.weight, 0))
+  const teamAvg3 = w3.length ? w3.reduce((a, b) => a + b, 0) / w3.length : 0
   const ts = p1Rows.map(starOf).reduce((a, s) => ({ sum: a.sum + s.sum, cnt: a.cnt + s.cnt }), { sum: 0, cnt: 0 })
   const teamStar = ts.cnt > 0 ? ts.sum / ts.cnt : null
+  const SS = R.smallSample
 
   return rows.map((r): TechKpiResult => {
     const uid = r.sys_user_id
@@ -460,34 +557,60 @@ export function calcTech(R: TechRules, d: KpiInputs, manual: Record<string, Manu
     const isNight = shift === 'night'
     const m: ManualEntry = manual[key] || {}
     const ai = d.ai[key]
-    const p1 = p1Rows.includes(r)
-      ? calcPart1(r, R, m, isNight, { teamAvg: teamAvg1, star: starOf(r), teamStar, reply: d.reply[key], ai: ai ? { avg: ai.avg, count: ai.count } : null })
+    const sessions = r.start_session_pv || 0
+    const p1 = sessions > 0
+      ? calcPart1(r, R, m, isNight, sessions < SS.p1MinSessions ? SS.cap : null, { teamAvg: teamAvg1, star: starOf(r), teamStar, reply: d.reply[key], ai: ai ? { avg: ai.avg, count: ai.count } : null })
       : null
     const wg = group[key]
-    const p2 = wg && wg.threads.length ? calcPart2(R, m, isNight, wg, teamAvg2, feedback[key] || { complaint: 0, mild: 0, praise: 0 }) : null
+    const fb = feedback[key] || { complaint: 0, mild: 0, praise: 0 }
+    const p2 = wg && wg.threads.length ? calcPart2(R, m, isNight, wg.threads.length < SS.p2MinIssues ? SS.cap : null, wg, teamAvg2, fb) : null
+    const tl = ticketList(uid)
+    const p3 = tl.length ? calcPart3(R, m, tl, tickets[key]?.opsName || '', teamAvg3) : null
 
     const T = R.total
-    let num = 0
-    let den = 0
-    if (p1) { num += p1.score * T.part1Weight; den += T.part1Weight }
-    if (p2) { num += p2.score * T.part2Weight; den += T.part2Weight }
-    const partScore = den > 0 ? (num / den) * ((T.part1Weight + T.part2Weight) / 100) : 0
-    const supervisorDefaulted = m.supervisorScore == null
-    const supervisorScore = Math.min(T.supervisorMax, Math.max(0, m.supervisorScore ?? T.supervisorDefault))
+    // 第一、二项整项没数据按 noData 分；第三项没工单，权重平均分给第一、二项
+    const p1Used = p1 ? p1.score : R.noData.score
+    const p2Used = p2 ? p2.score : R.noData.score
+    const weights = p3 ? { p1: T.part1Weight, p2: T.part2Weight, p3: T.part3Weight } : { p1: T.part1Weight + T.part3Weight / 2, p2: T.part2Weight + T.part3Weight / 2, p3: 0 }
+    const partScore = (p1Used * weights.p1 + p2Used * weights.p2 + (p3 ? p3.score * weights.p3 : 0)) / 100
+
+    const SV = R.supervisor
+    const clamp = (v: number | undefined, max: number, def: number): number => (v == null ? def : Math.min(max, Math.max(0, Number(v))))
+    const attendanceScore = clamp(m.attendanceScore, SV.attendanceMax, SV.attendanceDefault)
+    const collabScore = clamp(m.collabScore, SV.collabMax, SV.collabDefault)
+    const supervisorScore = r1(attendanceScore + collabScore)
     const finalScore = r1(partScore + supervisorScore)
-    const star = !!p1 && !!p2 && p1.score >= R.star.partMin && p2.score >= R.star.partMin && finalScore >= R.star.totalMin
+
+    const violation = !!m.p1Violation || !!m.p2Violation
+    const complaints = (m.p1Complaints || 0) + (m.p2Complaints || 0) + fb.complaint
+    const { coeff, violationCapped } = coefficientOf(R, finalScore, violation)
+    const S = R.star
+    const starMissing: string[] = []
+    if (finalScore < S.totalMin) starMissing.push(`总分不到 ${S.totalMin}`)
+    if (p1Used < S.partMin) starMissing.push(`第一项不到 ${S.partMin}`)
+    if (p2Used < S.partMin) starMissing.push(`第二项不到 ${S.partMin}`)
+    if (p3 && p3.score < S.partMin) starMissing.push(`第三项不到 ${S.partMin}`)
+    if (collabScore < S.collabMin) starMissing.push(`协作与工作表现不到 ${S.collabMin}`)
+    if (complaints > 0) starMissing.push('当月有有效投诉')
+    if (violation) starMissing.push('当月有违规话术 / 泄露信息')
+    const starEligible = starMissing.length === 0
     const online = d.online[key]
     return {
       sysUserId: uid,
       name: d.nameOf(uid, r.nickname),
       shiftLabel: d.shiftLabel(shift),
       isNight,
-      p1, p2,
-      supervisorScore,
+      p1, p2, p3,
+      p1Used, p2Used, p3Used: p3 ? p3.score : null,
+      weights,
+      attendanceScore, collabScore, supervisorScore,
       supervisorNote: m.supervisorNote || '',
-      supervisorDefaulted,
+      supervisorDefaulted: m.attendanceScore == null && m.collabScore == null,
       finalScore,
-      star,
+      coeff, violationCapped,
+      starEligible,
+      star: starEligible && !!m.starNominated,
+      starMissing,
       loginSec: online?.login_duration || 0,
       onlineSec: online?.online_duration || 0,
       busySec: online?.busy_duration || 0
@@ -565,10 +688,10 @@ export function issueBreakdown(P: TechRules['part2'], x: BreakdownInput): { item
     items.push({ key: 'timeliness', name: '处理时效', full: w.timeliness, score: pct(p, w.timeliness), value: `${dur(x.resolveSec)}（首次响应到给出解决办法）`, rule })
   }
   const cv = closureValue(P, x.status)
-  const ST: Record<string, string> = { resolved: '已解决', unresolved: '未解决、没交接', handed: '没解决、交接完整', handed_part: '没解决、交接不完整', unknown: '判断不了' }
+  const ST: Record<string, string> = { resolved: '已解决', unresolved: '未解决、没交接', handed: '没解决、交接完整', handed_part: '没解决、交接不完整', ticketed: '转成运维平台工单（建单视为有效交接）', unknown: '判断不了' }
   items.push({
     key: 'closure', name: '是否解决', full: w.closure, score: cv === null ? null : r1(cv * w.closure), value: ST[x.status] || x.status,
-    rule: cv === null ? '判断不了的不算' : `计 ${cv}（解决 1、交接完整 ${P.closureRule.handedFull}、不完整 ${P.closureRule.handedPart}、没解决 0）；人的闭环率按全部问题平均后再折算`
+    rule: cv === null ? '判断不了的不算' : `计 ${cv}（解决 1、交接完整 ${P.closureRule.handedFull}、转工单 ${P.closureRule.ticketed ?? 0.8}、交接不完整 ${P.closureRule.handedPart}、没解决 0）；人的闭环率按全部问题平均后再折算`
   })
 
   const D = P.deduction

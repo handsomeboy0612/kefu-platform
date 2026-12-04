@@ -5,6 +5,7 @@ import type { ExemptTarget } from './ExemptModal'
 
 const P1_NAMES: Record<string, string> = { sessions: '接待量', firstResp: '首次响应', avgResp: '平均响应', satisfaction: '客户满意度', aiQuality: 'AI 对话质量', replyRate: '人工回复率' }
 const P2_NAMES: Record<string, string> = { solved: '解决问题数', firstResp: '首次响应', avgResp: '平均响应', timeliness: '处理时效', closure: '问题闭环率', satisfaction: '客户满意度' }
+const P3_NAMES: Record<string, string> = { volume: '工单处理量', sla: 'SLA 达成率', firstPass: '一次验收通过率' }
 
 const Items: React.FC<{ items: Record<string, KpiItem>; names: Record<string, string> }> = ({ items, names }) => (
   <div className="kpi-items">
@@ -16,7 +17,19 @@ const Items: React.FC<{ items: Record<string, KpiItem>; names: Record<string, st
   </div>
 )
 
-/** 技术支持部结果表：第一项 · 客服接待、第二项 · 对公群、主管评分 → 总 KPI */
+/** 大项得分那一行：得分 + 封顶 / 加扣分说明（旧报表另有每项等级） */
+const PartHead: React.FC<{ score: number; grade?: string; coeff?: number; capped?: boolean; capText?: string; extra?: React.ReactNode }> = ({ score, grade, coeff, capped, capText, extra }) => (
+  <div className="kpi-part-head">
+    <b className="kpi-total" style={{ fontSize: 18 }}>{score}</b>
+    {grade && <KpiGrade grade={grade} coeff={coeff} />}
+    {capped && <Tooltip content={capText}><span className="pill-tag warning">封顶</span></Tooltip>}
+    {extra}
+  </div>
+)
+
+const noData = (text: string): React.ReactNode => <span className="form-hint" style={{ margin: 0 }}>{text}</span>
+
+/** 技术支持部结果表：第一项 · 客服接待、第二项 · 对公群、第三项 · 工单处理、主管评分 → 总 KPI、绩效工资系数 */
 const TechTable: React.FC<{
   results: TechResult[]
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -25,6 +38,11 @@ const TechTable: React.FC<{
   onManual?: (r: TechResult) => void
 }> = ({ results, rules, onExempt, onManual }) => {
   const T = rules.total
+  // 2026-11-26 标准以前生成的报表：两大项 + 10 分制主管评分，没有第三项和系数
+  const legacy = !results.some((r) => r.weights)
+  const SS = rules.smallSample || { p1MinSessions: 10, p2MinIssues: 3, cap: 85 }
+  const ND = rules.noData?.score ?? 80
+  const P3T = rules.part3?.tickets || { lowMax: 3, lowCap: 80 }
   const columns = [
     { title: '#', key: 'rank', width: 48, render: (_: unknown, __: unknown, i: number) => <span className="kpi-rank">{i + 1}</span> },
     {
@@ -33,6 +51,7 @@ const TechTable: React.FC<{
         <div>
           <b style={{ fontWeight: 600 }}>{v}</b>
           {r.star && <span className="pill-tag success" style={{ marginLeft: 6 }}>卓越之星</span>}
+          {!r.star && r.starEligible && <Tooltip content="过了卓越之星门槛，主管在「录入」里提名后才算"><span className="pill-tag muted" style={{ marginLeft: 6 }}>够门槛</span></Tooltip>}
           <div className="kpi-cell-sub">{r.shiftLabel}</div>
         </div>
       )
@@ -41,15 +60,14 @@ const TechTable: React.FC<{
       title: `第一项 · 客服接待 ${T.part1Weight}%`, key: 'p1',
       render: (_: unknown, r: TechResult) => {
         const p = r.p1
-        if (!p) return <span className="form-hint" style={{ margin: 0 }}>本期没有网页接待，不考核</span>
+        if (!p) return noData(legacy ? '本期没有网页接待，不考核' : `本期没有网页接待，按 ${ND} 分计`)
         return (
           <div className="kpi-part">
-            <div className="kpi-part-head">
-              <b className="kpi-total" style={{ fontSize: 18 }}>{p.score}</b>
-              <KpiGrade grade={p.grade} coeff={p.coeff} />
-              {p.transitionApplied && <Tooltip content="AI 对话质量没有数据，按过渡期把它的分值加给接待量 / 满意度 / 响应速度"><span className="pill-tag muted">过渡期</span></Tooltip>}
-              {(p.bonus > 0 || p.deduction > 0) && <span className="kpi-cell-sub">{p.bonus ? `加 ${p.bonus}` : ''}{p.deduction ? ` 扣 ${p.deduction}` : ''}</span>}
-            </div>
+            <PartHead score={p.score} grade={p.grade} coeff={p.coeff} capped={p.capped} capText={`接待少于 ${SS.p1MinSessions} 次，最高按 ${SS.cap} 分计（扣分在之后扣）`}
+              extra={<>
+                {p.transitionApplied && <Tooltip content="AI 对话质量没有数据，按过渡期把它的分值加给接待量 / 满意度 / 响应速度"><span className="pill-tag muted">过渡期</span></Tooltip>}
+                {(p.bonus > 0 || p.deduction > 0) && <span className="kpi-cell-sub">{p.bonus ? `加 ${p.bonus}` : ''}{p.deduction ? ` 扣 ${p.deduction}` : ''}</span>}
+              </>} />
             <div className="kpi-cell-sub">
               接待 {p.sessionCnt}（团队 {p.teamAvgCnt}）· {p.respNoData ? '没有回复记录' : `首响 ${fmtSec(p.avgResponseSec)} 均响 ${fmtSec(p.avgReplySec)}`} ·{' '}
               <a className="copyable-name" onClick={() => onExempt?.({ kind: 'bad_review', sysUserId: r.sysUserId, name: r.name })}>
@@ -67,14 +85,15 @@ const TechTable: React.FC<{
       title: `第二项 · 对公群 ${T.part2Weight}%`, key: 'p2', width: 300,
       render: (_: unknown, r: TechResult) => {
         const p = r.p2
-        if (!p) return <span className="form-hint" style={{ margin: 0 }}>本期没有处理对公群问题，不考核（总分按第一项折算）</span>
+        if (!p) return noData(legacy ? '本期没有处理对公群问题，不考核（总分按第一项折算）' : `本期没有处理对公群问题，按 ${ND} 分计`)
         return (
           <div className="kpi-part">
-            <div className="kpi-part-head"><b className="kpi-total" style={{ fontSize: 18 }}>{p.score}</b><KpiGrade grade={p.grade} coeff={p.coeff} /></div>
+            <PartHead score={p.score} grade={p.grade} coeff={p.coeff} capped={p.capped} capText={`群问题少于 ${SS.p2MinIssues} 个，最高按 ${SS.cap} 分计（扣分在之后扣）`}
+              extra={(p.bonus > 0 || p.praise > 0 || p.deduction > 0) && <span className="kpi-cell-sub">{p.bonus ? `加 ${p.bonus}` : ''}{p.praise ? ` 表扬 +${p.praise}` : ''}{p.deduction ? ` 扣 ${p.deduction}` : ''}</span>} />
             {p.source === 'ai'
               ? <div className="kpi-cell-sub">
                   群问题 {p.threadCnt}{p.weightedCnt != null && p.weightedCnt !== p.threadCnt ? `（难度加权 ${p.weightedCnt}）` : ''}，{p.roomCnt} 个群，团队 {p.teamAvgCnt} · 首响 {fmtSec(p.avgFirstSec)} 均响 {fmtSec(p.avgReplySec)}<br />
-                  解决 {p.resolvedCnt} · 未解决 {p.unresolvedCnt}{p.handedCnt ? ` · 没解决交接 ${p.handedCnt}` : ''}{p.handedOutCnt ? ` · 交接出去 ${p.handedOutCnt}` : ''} · 判断不了 {p.unknownCnt} · 闭环 {p.closureRate == null ? '—' : `${p.closureRate}%`}
+                  解决 {p.resolvedCnt} · 未解决 {p.unresolvedCnt}{p.ticketedCnt ? ` · 转工单 ${p.ticketedCnt}` : ''}{p.handedCnt ? ` · 没解决交接 ${p.handedCnt}` : ''}{p.handedOutCnt ? ` · 交接出去 ${p.handedOutCnt}` : ''} · 判断不了 {p.unknownCnt} · 闭环 {p.closureRate == null ? '—' : `${p.closureRate}%`}
                   {p.avgResolveSec != null ? ` · 平均处理 ${fmtSec(p.avgResolveSec)}` : ''}
                   {p.feedback && (p.feedback.complaint || p.feedback.mild || p.feedback.praise)
                     ? <><br />群里的：投诉 {p.feedback.complaint} · 抱怨 {p.feedback.mild} · 表扬 {p.feedback.praise}</> : null}
@@ -87,18 +106,55 @@ const TechTable: React.FC<{
         )
       }
     },
+    ...(legacy ? [] : [{
+      title: `第三项 · 工单 ${T.part3Weight}%`, key: 'p3', width: 240,
+      render: (_: unknown, r: TechResult) => {
+        const p = r.p3
+        if (!p) return noData(`本期没有已关工单，第三项不计分（${T.part3Weight}% 平均分给第一、二项）`)
+        const prio = ['P0', 'P1', 'P2', 'P3'].filter((k) => p.byPriority[k]).map((k) => `${k} ${p.byPriority[k]}`).join(' · ')
+        return (
+          <div className="kpi-part">
+            <PartHead score={p.score} capped={p.capped} capText={`当期已关工单 ${p.ticketCnt} 张（${P3T.lowMax} 张及以下），最高按 ${P3T.lowCap} 分计（扣分在之后扣）`}
+              extra={p.deduction > 0 && <span className="kpi-cell-sub">扣 {p.deduction}</span>} />
+            <div className="kpi-cell-sub">
+              已关 {p.ticketCnt} 张{p.transferredOutCnt ? `（转出 ${p.transferredOutCnt} 张各记 0.5）` : ''} · 加权 {p.weightedCnt}（团队 {p.teamAvgCnt}）<br />
+              {prio}{p.customerCnt ? ` · 客户问题 ${p.customerCnt}` : ''}<br />
+              SLA {p.slaTotal ? `${p.slaMet}/${p.slaTotal}` : '—'} · 一次通过 {p.submitCnt ? `${p.passCnt}/${p.submitCnt}` : '—'}
+              {p.overdueNoUpdate.length ? <><br />超时没更新进度：{p.overdueNoUpdate.join('、')}</> : null}
+            </div>
+            <Items items={p.items} names={P3_NAMES} />
+          </div>
+        )
+      }
+    }]),
     {
-      title: `主管评分 ${T.supervisorMax}`, key: 'sup', width: 120,
+      title: `主管评分 ${T.supervisorMax}`, key: 'sup', width: 130,
       render: (_: unknown, r: TechResult) => (
         <div>
-          <Tooltip content={r.supervisorNote || (r.supervisorDefaulted ? `还没录入，按默认 ${T.supervisorDefault} 分` : '没写评语')}>
+          <Tooltip content={r.supervisorNote || (r.supervisorDefaulted ? '还没录入，按默认分' : '没写评语')}>
             <b style={{ color: r.supervisorDefaulted ? 'var(--app-text-3)' : 'var(--app-text-1)' }}>{r.supervisorScore}{r.supervisorDefaulted ? ' 默认' : ''}</b>
           </Tooltip>
+          {r.attendanceScore != null && <div className="kpi-cell-sub">出勤 {r.attendanceScore} · 协作 {r.collabScore}</div>}
           {onManual && <div><Button size="small" theme="borderless" onClick={() => onManual(r)}>录入</Button></div>}
         </div>
       )
     },
-    { title: '总 KPI', dataIndex: 'finalScore', width: 90, render: (v: number) => <b className="kpi-total">{v}</b> }
+    {
+      title: legacy ? '总 KPI' : '总 KPI · 系数', dataIndex: 'finalScore', width: 110,
+      render: (v: number, r: TechResult) => (
+        <div>
+          <b className="kpi-total">{v}</b>
+          {r.coeff != null && (
+            <Tooltip content={r.violationCapped ? `有违规话术 / 泄露信息，当月最高 ${r.coeff}%` : '绩效工资系数（以月度绩效考核表为准）'}>
+              <div className="kpi-cell-sub">系数 {r.coeff}%{r.violationCapped ? '（违规封顶）' : ''}</div>
+            </Tooltip>
+          )}
+          {r.weights && r.weights.p3 === 0 && <div className="kpi-cell-sub">按 {r.weights.p1}/{r.weights.p2} 折算</div>}
+          {/* 分数都够了、只差协作分的，提醒一下主管（协作默认 6 分，人人都差这一条，不全列） */}
+          {!!r.starMissing?.length && r.starMissing.every((m) => m.includes('协作')) && <div className="kpi-cell-sub">分数够卓越之星，差协作与工作表现 ≥ {rules.star?.collabMin ?? 9}</div>}
+        </div>
+      )
+    }
   ]
   return <Table rowKey="sysUserId" columns={columns} dataSource={results} pagination={false} size="middle" />
 }

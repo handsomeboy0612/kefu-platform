@@ -843,6 +843,7 @@ a.app-nav-item { text-decoration: none; }
 .pill-tag.success { background: #E8F3EC; color: #2F6B47; }
 .pill-tag.muted   { background: var(--app-hover-bg); color: var(--app-text-2); }
 .pill-tag.danger  { background: #F8E9E5; color: #9C3B26; }
+.pill-tag.warning { background: #FBF1DF; color: #8A5A0B; }
 
 .form-grid {
   display: grid;

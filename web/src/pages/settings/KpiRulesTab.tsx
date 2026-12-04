@@ -35,6 +35,7 @@ const NIGHT_TIER = [{ key: 'maxSec', label: '多少秒以内', unit: '秒' }, { 
 const GRADES = [{ key: 'label', label: '等级', text: true }, { key: 'min', label: '分数线（≥）', unit: '分' }, { key: 'coeff', label: '绩效系数', step: 0.05 }]
 const CLOSURE_POINT = [{ key: 'rate', label: '闭环率达到', unit: '%' }, { key: 'percent', label: '得该项分值的', unit: '%' }]
 const BONUS = [{ key: 'ratio', label: '达到团队平均的', unit: '倍', step: 0.1 }, { key: 'extra', label: '额外加', unit: '分' }]
+const COEFF = [{ key: 'min', label: '总分（≥）', unit: '分' }, { key: 'percent', label: '绩效工资系数', unit: '%' }]
 
 const volume = (base: string, who: string): Field[] => [
   { kind: 'num', path: `${base}.avgPercent`, label: `${who}：刚好等于团队平均时得`, unit: '%' },
@@ -108,16 +109,44 @@ const CS_SCHEMA: Section[] = [
 
 const TECH_SCHEMA: Section[] = [
   {
-    title: '总分构成', desc: '按《技术支持部绩效考核标准》：第一项 = 网页客服接待（SaleSmartly 在线咨询），第二项 = 对公群技术售后（企业微信对公群里的客户问题）。总 KPI = 第一项 × 占比 + 第二项 × 占比 + 主管评分；三者合计 100。某人只有一项有数据时，按那一项折算。',
-    sum: { paths: ['total.part1Weight', 'total.part2Weight', 'total.supervisorMax'], target: 100 },
+    title: '总分构成', desc: '按《技术支持部绩效考核标准》（2026-11-26）：第一项 = 网页客服接待（SaleSmartly 在线咨询），第二项 = 对公群技术售后（企业微信对公群里的客户问题），第三项 = 工单处理（运维平台工单中心）。总 KPI = 三大项 × 各自权重 + 主管评分；四者合计 100。第三项当期没有已关工单的人，它的权重平均分给第一、二项。',
+    sum: { paths: ['total.part1Weight', 'total.part2Weight', 'total.part3Weight', 'total.supervisorMax'], target: 100 },
     fields: [
       { kind: 'num', path: 'total.part1Weight', label: '第一项 · 客服接待', unit: '%' },
       { kind: 'num', path: 'total.part2Weight', label: '第二项 · 对公群技术售后', unit: '%' },
+      { kind: 'num', path: 'total.part3Weight', label: '第三项 · 工单处理', unit: '%' },
       { kind: 'num', path: 'total.supervisorMax', label: '主管评分满分', unit: '分' },
-      { kind: 'num', path: 'total.supervisorDefault', label: '主管评分没录入时按', unit: '分', step: 0.5 },
-      { kind: 'bool', path: 'transition', label: '过渡期', hint: 'AI 对话质量没数据时，分值加给接待量 / 满意度 / 响应速度；评价不足的人用团队均分代替' },
-      { kind: 'num', path: 'star.partMin', label: '卓越之星：两大项各不低于', unit: '分' },
-      { kind: 'num', path: 'star.totalMin', label: '卓越之星：总 KPI 不低于', unit: '分' }
+      { kind: 'num', path: 'noData.score', label: '第一 / 二项整项没数据时按', unit: '分', hint: '当班有值守、但本期没有网页接待或群问题（如通宵班），这一项按这个分计，权重不挪' },
+      { kind: 'num', path: 'smallSample.p1MinSessions', label: '样本过少：第一项接待少于', unit: '次' },
+      { kind: 'num', path: 'smallSample.p2MinIssues', label: '样本过少：第二项群问题少于', unit: '个' },
+      { kind: 'num', path: 'smallSample.cap', label: '样本过少时这一项最高按', unit: '分', hint: '实际得分低于这个的按实际；扣分在之后扣' },
+      { kind: 'bool', path: 'transition', label: '过渡期', hint: 'AI 对话质量没数据时，分值加给接待量 / 满意度 / 响应速度；评价不足的人用团队均分代替' }
+    ]
+  },
+  {
+    title: '主管评分', desc: '主管评分 = 出勤与守纪 + 协作与工作表现，在「绩效考核 → 录入」里按人每月填。出勤按人事考勤：无迟到早退旷工 10 分，迟到早退 ≤3 次 7 分，3 次及以上或旷工 1 天 3 分，旷工超 1 天 0 分。协作以 6 分为基准，8 分及以上或 4 分及以下要写事例。',
+    sum: { paths: ['supervisor.attendanceMax', 'supervisor.collabMax'], target: 'total.supervisorMax' },
+    fields: [
+      { kind: 'num', path: 'supervisor.attendanceMax', label: '出勤与守纪满分', unit: '分' },
+      { kind: 'num', path: 'supervisor.attendanceDefault', label: '出勤与守纪没录入时按', unit: '分', step: 0.5 },
+      { kind: 'num', path: 'supervisor.collabMax', label: '协作与工作表现满分', unit: '分' },
+      { kind: 'num', path: 'supervisor.collabDefault', label: '协作与工作表现基准（没录入时按）', unit: '分', step: 0.5 },
+      { kind: 'num', path: 'supervisor.collabAvgMax', label: '同一主管给团队打的协作平均分不超过', unit: '分', step: 0.5, hint: '超过了报表里会提醒' }
+    ]
+  },
+  {
+    title: '绩效工资系数', desc: '按总 KPI 从高到低匹配，以月度绩效考核表为准。标准写的是「85 分以上 100%，低于 85 逐档下调、每档差 5%」，默认按每 5 分一档，请按考核表核对。表现特别优秀的评卓越之星另发奖金，不再上调系数。',
+    fields: [
+      { kind: 'tiers', path: 'coefficient.tiers', label: '系数档位', cols: COEFF },
+      { kind: 'num', path: 'coefficient.violationMax', label: '违规话术 / 泄露信息当月系数最高', unit: '%' }
+    ]
+  },
+  {
+    title: '卓越之星', desc: '门槛四个条件同时满足：总分、三大项（第三项当月没有工单的不看）、协作与工作表现都达标，且由主管提名（在「录入」里勾）。当月有有效投诉或违规话术、泄露信息的不能评。',
+    fields: [
+      { kind: 'num', path: 'star.totalMin', label: '总 KPI 不低于', unit: '分' },
+      { kind: 'num', path: 'star.partMin', label: '三大项各不低于', unit: '分' },
+      { kind: 'num', path: 'star.collabMin', label: '协作与工作表现不低于', unit: '分', step: 0.5 }
     ]
   },
   {
@@ -173,7 +202,7 @@ const TECH_SCHEMA: Section[] = [
     ]
   },
   {
-    title: '第二项（对公群技术售后）· 各小项分值', desc: '合计 100。对公群按 AI 整理的客户问题算：一个客户问题算一件，处理人、状态、难度按主管在「群问题」里改过的算。某小项没数据就不计分，按能考核的小项折算。',
+    title: '第二项（对公群技术售后）· 各小项分值', desc: '合计 100。对公群按 AI 整理的客户问题算：一个客户问题算一件，处理人、状态、难度都按 AI 判的。某小项没数据就不计分，按能考核的小项折算。',
     sum: { paths: ['part2.weights.solved', 'part2.weights.firstResp', 'part2.weights.avgResp', 'part2.weights.timeliness', 'part2.weights.closure', 'part2.weights.satisfaction'], target: 100 },
     fields: [
       { kind: 'num', path: 'part2.weights.solved', label: '解决问题数', unit: '分' },
@@ -219,9 +248,10 @@ const TECH_SCHEMA: Section[] = [
     ]
   },
   {
-    title: '第二项（对公群技术售后）· 问题闭环率', desc: '闭环率 = 各问题计分之和 ÷ 问题数：自己解决算 1（客户确认，或 24 小时内没再追问）；没解决但交接了，按下面的计分（交接人那一份按交接情况算，交接情况由 AI 判断）；没解决、没交接算 0。判断不了的问题不算。闭环率在两点之间线性折算，低于最后一点得最后一点的分。',
+    title: '第二项（对公群技术售后）· 问题闭环率', desc: '闭环率 = 各问题计分之和 ÷ 问题数：自己解决算 1（客户确认，或 24 小时内没再追问）；没解决但交接了，按下面的计分（交接人那一份按交接情况算，交接情况由 AI 判断）；转成运维平台工单并告诉了客户的，建单视为有效交接（后续处理算第三项）；没解决、没交接算 0。判断不了的问题不算。闭环率在两点之间线性折算，低于最后一点得最后一点的分。',
     fields: [
       { kind: 'num', path: 'part2.closureRule.handedFull', label: '没解决但交接完整，算', unit: '个', step: 0.1 },
+      { kind: 'num', path: 'part2.closureRule.ticketed', label: '转成运维平台工单并告诉了客户，算', unit: '个', step: 0.1 },
       { kind: 'num', path: 'part2.closureRule.handedPart', label: '有交接但不完整，算', unit: '个', step: 0.1 },
       { kind: 'tiers', path: 'part2.closureRule.points', label: '闭环率计分点', cols: CLOSURE_POINT }
     ]
@@ -237,11 +267,43 @@ const TECH_SCHEMA: Section[] = [
       { kind: 'num', path: 'part2.deduction.ignored2h', label: '超过 2 小时或因此被投诉每次扣', unit: '分' },
       { kind: 'num', path: 'part2.deduction.handoverMiss', label: '交接遗漏每次扣', unit: '分' },
       { kind: 'num', path: 'part2.deduction.wrongInfo', label: '给错信息造成损失每次扣', unit: '分' },
+      { kind: 'num', path: 'part2.deduction.missedTicket', label: '应该建工单却没建、导致问题遗漏每次扣', unit: '分' },
       { kind: 'num', path: 'part2.deduction.violation', label: '违规话术 / 泄露信息扣', unit: '分' },
       { kind: 'num', path: 'part2.deduction.cap', label: '每月最多扣', unit: '分' }
     ]
   },
-  { title: '等级', desc: '第一项、第二项通用；S 另需当月没有有效投诉，违规当月不能评 S / A。', fields: [{ kind: 'tiers', path: 'grades', label: '等级线', cols: GRADES }] }
+  {
+    title: '第三项（工单处理）· 各小项分值', desc: '按运维平台工单中心里关单时间落在考核时段的已关工单算（和运维平台 KPI / 排行榜口径一致：日常单、取消后强制关闭的不算），按关单时的处理人算；中途转交的转出人和最终处理人各记 0.5 单，部门负责人派单不算转交。运维平台的地址和凭证在「数据源与 AI → 运维平台」。',
+    sum: { paths: ['part3.weights.volume', 'part3.weights.sla', 'part3.weights.firstPass'], target: 100 },
+    fields: [
+      { kind: 'num', path: 'part3.weights.volume', label: '工单处理量', unit: '分' },
+      { kind: 'num', path: 'part3.weights.sla', label: 'SLA 达成率（得分 = 达成率 × 分值）', unit: '分' },
+      { kind: 'num', path: 'part3.weights.firstPass', label: '一次验收通过率（得分 = 通过率 × 分值）', unit: '分' }
+    ]
+  },
+  {
+    title: '第三项（工单处理）· 处理量', desc: '处理量 = 各工单的优先级权重 × 客群权重 × 份数之和，和团队平均（本期有已关工单的人）比：达到平均得下面的比例，平均 × 满分倍数得满分，中间线性；低于平均按「实际 ÷ 平均 × 比例」。不设额外加分。',
+    fields: [
+      { kind: 'num', path: 'part3.priority.P0', label: 'P0 工单算', unit: '单', step: 0.5 },
+      { kind: 'num', path: 'part3.priority.P1', label: 'P1 工单算', unit: '单', step: 0.5 },
+      { kind: 'num', path: 'part3.priority.P2', label: 'P2 工单算', unit: '单', step: 0.5 },
+      { kind: 'num', path: 'part3.priority.P3', label: 'P3 工单算', unit: '单', step: 0.5 },
+      { kind: 'num', path: 'part3.customer', label: '客户问题（外部客户 / 重要客户）再乘', unit: '倍', step: 0.1 },
+      { kind: 'num', path: 'part3.volume.avgPercent', label: '刚好等于团队平均时得', unit: '%' },
+      { kind: 'num', path: 'part3.volume.fullRatio', label: '达到团队平均几倍得满分', unit: '倍', step: 0.05 }
+    ]
+  },
+  {
+    title: '第三项（工单处理）· 工单少的处理和扣分', desc: '当期已关工单 0 张：第三项不计分，权重平均分给第一、二项；1 张到下面的张数：照常计分，但最高按下面的分计（扣分在之后扣）；更多的按实际得分。超过 SLA 且处理人期间一条进度都没写（只写「处理中」「收到」不算）的工单自动扣分，其余两项在「录入」里填。',
+    fields: [
+      { kind: 'num', path: 'part3.tickets.lowMax', label: '已关工单不超过几张算「工单少」', unit: '张' },
+      { kind: 'num', path: 'part3.tickets.lowCap', label: '工单少时第三项最高按', unit: '分' },
+      { kind: 'num', path: 'part3.deduction.overdueNoUpdate', label: '超过 SLA 且期间没有进度更新每次扣', unit: '分' },
+      { kind: 'num', path: 'part3.deduction.delayLoss', label: 'P0 / P1 延误造成客户损失或投诉每次扣', unit: '分' },
+      { kind: 'num', path: 'part3.deduction.evasive', label: '为规避考核随意转交、取消工单每次扣', unit: '分' },
+      { kind: 'num', path: 'part3.deduction.cap', label: '每月最多扣', unit: '分' }
+    ]
+  }
 ]
 
 interface RulesResp { rules: Obj; isDefault: boolean; updatedAt: number; updatedBy: string; template: 'cs' | 'tech'; defaults: Obj }
@@ -348,7 +410,7 @@ const KpiRulesTab: React.FC = () => {
   return (
     <div className="stack">
       <div className="notice" style={{ marginTop: 0 }}>
-        {data.template === 'tech' ? '技术支持部绩效考核标准（2026-11-11）' : '客服部考核规则'}，默认值和原桌面版一样。
+        {data.template === 'tech' ? '技术支持部绩效考核标准（2026-11-26）' : '客服部考核规则，默认值和原桌面版一样'}。
         改了只影响本部门，保存后重新生成报表才生效；已经生成的历史报表按当时的规则存着，不会变。
       </div>
       {schema.map((sec) => {

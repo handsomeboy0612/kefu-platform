@@ -1,5 +1,5 @@
 /**
- * 部门设置接口（SaleSmartly / AI 接口 / 群聊归档服务）。
+ * 部门设置接口（SaleSmartly / AI 接口 / 群聊归档服务 / 运维平台）。
  * 主管只能读写自己部门，总管理员可以操作任意部门（请求带 dept = 部门 code）。
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
@@ -11,6 +11,7 @@ import {
 import { testSalesmartly } from '../services/salesmartly'
 import { testAI } from '../services/ai'
 import { testArchive } from '../services/archive'
+import { testOps } from '../services/ops'
 
 /** 解析部门和设置项；这个部门没有的项（如客服部的群聊归档）当作不存在 */
 async function resolve(req: FastifyRequest): Promise<{ dept: Department; section: DeptSection }> {
@@ -30,6 +31,7 @@ async function runTest(section: DeptSection, v: DeptSettings[DeptSection]): Prom
     case 'salesmartly': return testSalesmartly(v as DeptSettings['salesmartly'])
     case 'ai': return testAI(v as DeptSettings['ai'])
     case 'archive': return testArchive(v as DeptSettings['archive'])
+    case 'ops': return testOps(v as DeptSettings['ops'])
   }
 }
 

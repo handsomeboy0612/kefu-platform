@@ -37,8 +37,8 @@ interface Detail {
   feedback: Fb[]
 }
 
-const STATUS_TEXT: Record<string, string> = { resolved: '已解决', unresolved: '未解决', unknown: '判断不了', handed: '交接完整', handed_part: '交接不完整' }
-const STATUS_CLASS: Record<string, string> = { resolved: 'success', unresolved: 'danger', unknown: 'muted', handed: 'muted', handed_part: 'muted' }
+const STATUS_TEXT: Record<string, string> = { resolved: '已解决', unresolved: '未解决', ticketed: '已转工单', unknown: '判断不了', handed: '交接完整', handed_part: '交接不完整' }
+const STATUS_CLASS: Record<string, string> = { resolved: 'success', unresolved: 'danger', ticketed: 'warning', unknown: 'muted', handed: 'muted', handed_part: 'muted' }
 const HANDOVER_TEXT: Record<string, string> = { full: '交接完整', part: '交接不完整', none: '没交接' }
 const FB_KIND: Record<string, string> = { complaint: '有效投诉', mild: '轻度抱怨', praise: '点名表扬' }
 const FB_CLASS: Record<string, string> = { complaint: 'danger', mild: 'muted', praise: 'success' }

@@ -1,5 +1,6 @@
 /**
  * 绩效考核接口：考核规则、生成报表（自动存快照）、历史快照、回复率 / 差评剔除、技术支持部的每月人工录入。
+ * 技术支持部生成报表时另从运维平台（MCP 只读 SQL）拉已关工单算第三项。
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { audit, HttpError, resolveDepartment, type Department } from '../auth'
@@ -11,6 +12,10 @@ import { calcCs } from '../kpi/calc-cs'
 import { calcTech, type GroupStats } from '../kpi/calc-tech'
 import { confirmedFeedback, coverage, issueStats } from '../kpi/data'
 import { refreshIssueSessions } from '../issues/sessions'
+import { getDeptSetting, isSectionConfigured } from '../settings'
+import { fetchOpsData } from '../services/ops'
+import { describeFetchError } from '../services/salesmartly'
+import { matchOpsUsers, ticketCredits, type TicketLoad } from '../kpi/tickets'
 
 const MAX_DAYS = 62
 const ANCHOR = 'IF(s.assign_time > 0, s.assign_time, s.start_time)'
@@ -50,6 +55,26 @@ async function loadGroupStats(dept: Department, projectId: string, begin: number
   if (!dept.groupChat) return {}
   await refreshIssueSessions(dept)
   return issueStats(projectId, dept.id, begin, end)
+}
+
+/**
+ * 第三项 · 工单处理：从运维平台拉时段里关单的工单，按名字对上本部门成员。
+ * 运维平台没配置 → 返回 null（第三项按 0 张处理，页面提示）；配置了但拉不到 → 报错，不生成报表。
+ */
+async function loadTickets(dept: Department, projectId: string, R: TechRules, begin: number, end: number): Promise<TicketLoad | null> {
+  const cfg = await getDeptSetting(dept.code, 'ops')
+  if (!isSectionConfigured('ops', cfg)) return null
+  let data
+  try {
+    data = await fetchOpsData(cfg, begin, end)
+  } catch (err) {
+    throw new HttpError(502, `从运维平台拉工单失败：${describeFetchError(err)}`)
+  }
+  const members = await query<{ sys_user_id: number; nickname: string }>(
+    'SELECT sys_user_id, nickname FROM members WHERE project_id = ? AND department_id = ?', [projectId, dept.id]
+  )
+  const map = matchOpsUsers(members.map((m) => ({ sysUserId: Number(m.sys_user_id), nickname: m.nickname })), data.users)
+  return ticketCredits(R.part3, data, map, new Map(members.map((m) => [Number(m.sys_user_id), m.nickname])))
 }
 
 /** 检查会话属于本部门客服 */
@@ -114,11 +139,23 @@ export async function kpiRoutes(app: FastifyInstance): Promise<void> {
       throw err
     }
     const month = monthOf(begin)
-    const results = dept.kpiTemplate === 'tech'
-      ? calcTech(rules as TechRules, inputs, await getManual(dept.id, month), await loadGroupStats(dept, projectId, begin, end), dept.groupChat ? await confirmedFeedback(projectId, dept.id, begin, end) : {})
-      : calcCs(rules as CsRules, inputs)
+    let tickets: TicketLoad | null = null
+    let results
+    if (dept.kpiTemplate === 'tech') {
+      tickets = await loadTickets(dept, projectId, rules as TechRules, begin, end)
+      results = calcTech(
+        rules as TechRules, inputs, await getManual(dept.id, month), await loadGroupStats(dept, projectId, begin, end),
+        dept.groupChat ? await confirmedFeedback(projectId, dept.id, begin, end) : {}, tickets?.stats || {}
+      )
+    } else {
+      results = calcCs(rules as CsRules, inputs)
+    }
     const uncached = Object.values(inputs.reply).reduce((s, v) => s + v.uncached, 0)
-    const payload = { results, excluded: inputs.excluded, month, replyUncached: uncached }
+    const payload = {
+      results, excluded: inputs.excluded, month, replyUncached: uncached,
+      // 第三项的来源：没配置运维平台时 configured = false；unmatched = 有工单但对不上本部门成员的运维平台账号
+      ...(dept.kpiTemplate === 'tech' ? { tickets: { configured: !!tickets, department: tickets?.department || '', unmatched: tickets?.unmatched || [], commentSource: tickets?.commentSource || '' } } : {})
+    }
 
     const t = now()
     await execute(
@@ -263,14 +300,22 @@ export async function kpiRoutes(app: FastifyInstance): Promise<void> {
     } else {
       const e = body.entry
       const n = (v: unknown): number | undefined => (v === undefined || v === null || v === '' ? undefined : Math.max(0, Math.trunc(Number(v)) || 0))
+      const score = (v: unknown, max: number): number | undefined => (v == null || v === '' ? undefined : Math.min(max, Math.max(0, Number(v) || 0)))
+      const SV = R.supervisor
       const clean: ManualEntry = {
-        supervisorScore: e.supervisorScore == null || (e.supervisorScore as unknown) === '' ? undefined : Math.min(R.total.supervisorMax, Math.max(0, Number(e.supervisorScore))),
+        attendanceScore: score(e.attendanceScore, SV.attendanceMax),
+        collabScore: score(e.collabScore, SV.collabMax),
         supervisorNote: e.supervisorNote ? String(e.supervisorNote).slice(0, 500) : undefined,
+        starNominated: !!e.starNominated || undefined,
         p1Complaints: n(e.p1Complaints), p1UnresolvedBad: n(e.p1UnresolvedBad), p1Violation: !!e.p1Violation || undefined,
         p2Complaints: n(e.p2Complaints), p2MildComplaints: n(e.p2MildComplaints), p2Praise: n(e.p2Praise),
         p2Ignored1h: n(e.p2Ignored1h), p2Ignored2h: n(e.p2Ignored2h), p2HandoverMiss: n(e.p2HandoverMiss), p2WrongInfo: n(e.p2WrongInfo),
-        p2Violation: !!e.p2Violation || undefined
+        p2MissedTicket: n(e.p2MissedTicket), p2Violation: !!e.p2Violation || undefined,
+        p3OverdueNoUpdate: n(e.p3OverdueNoUpdate), p3DelayLoss: n(e.p3DelayLoss), p3Evasive: n(e.p3Evasive)
       }
+      // 打 8 分及以上或 4 分及以下要写明具体事例（标准：事例写到日期和事件，月底在部门内公示）
+      const c = clean.collabScore
+      if (c != null && (c >= 8 || c <= 4) && !clean.supervisorNote) throw new HttpError(400, `协作与工作表现打 ${c} 分，要在评语里写明具体事例（日期和事件）`)
       await execute(
         `INSERT INTO kpi_manual (department_id, month, sys_user_id, data, updated_by, updated_at) VALUES (?, ?, ?, CAST(? AS JSON), ?, ?)
          ON DUPLICATE KEY UPDATE data = VALUES(data), updated_by = VALUES(updated_by), updated_at = VALUES(updated_at)`,

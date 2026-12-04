@@ -4,7 +4,7 @@ import { api } from '../../api'
 import { useAuth } from '../../auth'
 import { fmtTime } from '../../utils'
 
-type SectionKey = 'salesmartly' | 'ai' | 'archive'
+type SectionKey = 'salesmartly' | 'ai' | 'archive' | 'ops'
 
 interface FieldDef {
   key: string
@@ -64,6 +64,17 @@ const SECTIONS: SectionDef[] = [
       { key: 'apiKey', label: 'API Key', type: 'secret' }
     ],
     footnote: '归档服务和平台装在同一台电脑上，地址一般不用改。API Key 就是 D:\\wecom-archive\\.env 里的 API_KEY。'
+  },
+  {
+    key: 'ops',
+    title: '运维平台（工单）',
+    desc: '技术支持部第三项 · 工单处理从运维平台工单中心拉：考核时段里关单的工单、优先级、客群、SLA、审核退回、转交记录。只读，不会改运维平台的任何东西。',
+    fields: [
+      { key: 'mcpUrl', label: 'MCP 地址', type: 'text', placeholder: 'https://channel.yunwu.ai/mcp' },
+      { key: 'token', label: 'MCP 访问凭证', type: 'secret', placeholder: 'mcp_live_…（带不带 Bearer 都行）' },
+      { key: 'department', label: '运维平台里的部门名', type: 'text', placeholder: '技术支持部', hint: '按这个部门找运维平台账号，再按名字对上本部门成员（「王智」能对上「王智智」）。' }
+    ],
+    footnote: '凭证在运维平台「MCP 凭证」里新建，要能用 api-channel 业务库的只读 SQL；查询都按建凭证的人的账号留记录。'
   }
 ]
 

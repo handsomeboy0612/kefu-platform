@@ -40,10 +40,22 @@ function exportCsv(report: KpiReport, deptName: string): void {
       pct(r.replyRate), r.replyScore, r.avgStar < 0 ? '' : r.avgStar, r.scoredCnt, r.satisfyScore, r.avgResponseSec, r.avgReplySec, r.responseScore,
       r.aiAvgScore ?? '', r.aiScoredCount, r.aiComponent, r.finalScore, r.grade, r.coeff])
   } else {
-    head = ['排名', '客服', '班次', '第一项', '第一项等级', '接待量', '星级均分', '回复率', 'AI均分', '第二项', '第二项等级', '群问题数', '闭环率', '主管评分', '主管评语', '总KPI', '卓越之星']
-    rows = (report.results as TechResult[]).map((r, i) => [i + 1, r.name, r.shiftLabel, r.p1?.score ?? '', r.p1?.grade ?? '', r.p1?.sessionCnt ?? '',
-      r.p1 && r.p1.avgStar >= 0 ? r.p1.avgStar : '', r.p1 ? pct(r.p1.replyRate) : '', r.p1?.aiAvgScore ?? '', r.p2?.score ?? '', r.p2?.grade ?? '',
-      r.p2?.threadCnt ?? '', r.p2?.closureRate == null ? '' : `${r.p2.closureRate}%`, r.supervisorScore, r.supervisorNote, r.finalScore, r.star ? '是' : ''])
+    const legacy = !(report.results as TechResult[]).some((r) => r.weights)
+    if (legacy) {
+      head = ['排名', '客服', '班次', '第一项', '第一项等级', '接待量', '星级均分', '回复率', 'AI均分', '第二项', '第二项等级', '群问题数', '闭环率', '主管评分', '主管评语', '总KPI', '卓越之星']
+      rows = (report.results as TechResult[]).map((r, i) => [i + 1, r.name, r.shiftLabel, r.p1?.score ?? '', r.p1?.grade ?? '', r.p1?.sessionCnt ?? '',
+        r.p1 && r.p1.avgStar >= 0 ? r.p1.avgStar : '', r.p1 ? pct(r.p1.replyRate) : '', r.p1?.aiAvgScore ?? '', r.p2?.score ?? '', r.p2?.grade ?? '',
+        r.p2?.threadCnt ?? '', r.p2?.closureRate == null ? '' : `${r.p2.closureRate}%`, r.supervisorScore, r.supervisorNote, r.finalScore, r.star ? '是' : ''])
+    } else {
+      head = ['排名', '客服', '班次', '第一项', '第一项权重', '接待量', '星级均分', '回复率', 'AI均分', '第二项', '第二项权重', '群问题数', '闭环率',
+        '第三项', '第三项权重', '已关工单', 'SLA达成', '一次通过', '出勤与守纪', '协作与工作表现', '主管评分', '主管评语', '总KPI', '绩效工资系数', '卓越之星']
+      rows = (report.results as TechResult[]).map((r, i) => [i + 1, r.name, r.shiftLabel,
+        r.p1Used ?? '', `${r.weights?.p1 ?? ''}%`, r.p1?.sessionCnt ?? 0, r.p1 && r.p1.avgStar >= 0 ? r.p1.avgStar : '', r.p1 ? pct(r.p1.replyRate) : '', r.p1?.aiAvgScore ?? '',
+        r.p2Used ?? '', `${r.weights?.p2 ?? ''}%`, r.p2?.threadCnt ?? 0, r.p2?.closureRate == null ? '' : `${r.p2.closureRate}%`,
+        r.p3Used ?? '不计', `${r.weights?.p3 ?? 0}%`, r.p3?.ticketCnt ?? 0, r.p3?.slaTotal ? `${r.p3.slaMet}/${r.p3.slaTotal}` : '', r.p3?.submitCnt ? `${r.p3.passCnt}/${r.p3.submitCnt}` : '',
+        r.attendanceScore ?? '', r.collabScore ?? '', r.supervisorScore, r.supervisorNote, r.finalScore, r.coeff == null ? '' : `${r.coeff}%`,
+        r.star ? '是' : r.starEligible ? '够门槛（未提名）' : ''])
+    }
   }
   const csv = '﻿' + [head, ...rows].map((r) => r.map(esc).join(',')).join('\r\n')
   const a = document.createElement('a')
@@ -129,9 +141,20 @@ const KpiPage: React.FC = () => {
     const scores = report.results.map((r) => r.finalScore)
     const avg = scores.length ? Math.round((scores.reduce((a, b) => a + b, 0) / scores.length) * 10) / 10 : 0
     const grades: Record<string, number> = {}
+    // 技术支持部：新报表按绩效工资系数分布；旧报表按第一项等级
+    const coeffs: Record<string, number> = {}
+    let collabAvg: number | null = null
     if (report.template === 'cs') for (const r of report.results as CsResult[]) grades[r.grade] = (grades[r.grade] || 0) + 1
-    else for (const r of report.results as TechResult[]) if (r.p1) grades[r.p1.grade] = (grades[r.p1.grade] || 0) + 1
-    return { avg, grades }
+    else {
+      const rs = report.results as TechResult[]
+      for (const r of rs) {
+        if (r.coeff != null) coeffs[`${r.coeff}%`] = (coeffs[`${r.coeff}%`] || 0) + 1
+        else if (r.p1?.grade) grades[r.p1.grade] = (grades[r.p1.grade] || 0) + 1
+      }
+      const cs = rs.map((r) => r.collabScore).filter((x): x is number => x != null)
+      if (cs.length) collabAvg = Math.round((cs.reduce((a, b) => a + b, 0) / cs.length) * 10) / 10
+    }
+    return { avg, grades, coeffs, collabAvg }
   }, [report])
 
   if (!dept) return null
@@ -143,7 +166,7 @@ const KpiPage: React.FC = () => {
       <PageHeader
         title="绩效考核"
         desc={dept.kpiTemplate === 'tech'
-          ? '总 KPI = 第一项 · 客服接待 + 第二项 · 对公群技术售后 + 主管评分。规则在「设置 → 考核规则」。'
+          ? '总 KPI = 第一项 · 客服接待 + 第二项 · 对公群技术售后 + 第三项 · 工单处理 + 主管评分（出勤 + 协作）。规则在「设置 → 考核规则」。'
           : '综合分 = 接待量 + 人工回复率 + 客户满意度 + 响应速度 + AI 对话质量。规则在「设置 → 考核规则」。'}
         scope={dept.name}
         scopeHint="只算本部门勾了「参与考核」的客服 · 接待量、满意度、响应速度取自 SaleSmartly 报表，按分配时间统计"
@@ -209,12 +232,34 @@ const KpiPage: React.FC = () => {
           <div className="list-toolbar">
             <div className="footnote">
               {live ? '刚生成' : '历史报表'}：{day(report.begin)} ~ {day(report.end)}，{report.results.length} 人，平均 {summary.avg} 分；
-              等级 {Object.entries(summary.grades).sort(([a], [b]) => 'SABCD'.indexOf(a) - 'SABCD'.indexOf(b)).map(([g, n]) => `${g} ${n} 人`).join('、') || '—'}。
+              {Object.keys(summary.coeffs).length
+                ? <>绩效工资系数 {Object.entries(summary.coeffs).sort(([a], [b]) => parseFloat(b) - parseFloat(a)).map(([g, n]) => `${g} ${n} 人`).join('、')}。</>
+                : <>等级 {Object.entries(summary.grades).sort(([a], [b]) => 'SABCD'.indexOf(a) - 'SABCD'.indexOf(b)).map(([g, n]) => `${g} ${n} 人`).join('、') || '—'}。</>}
               生成于 {fmtTime(report.createdAt)} · {report.createdBy}
               {report.excluded.length ? `。没算进来的：${report.excluded.map((x) => `${x.name}（${x.reason}）`).join('、')}` : ''}
             </div>
             <Button style={{ marginLeft: 'auto' }} onClick={() => exportCsv(report, dept.name)}>导出 Excel（CSV）</Button>
           </div>
+          {report.tickets && !report.tickets.configured && (
+            <div className="notice error" style={{ marginTop: 0 }}>还没配置运维平台（设置 → 数据源与 AI → 运维平台），第三项 · 工单处理没算：所有人按「没有工单」处理，它的权重平均分给第一、二项。</div>
+          )}
+          {!!report.tickets?.unmatched.length && (
+            <div className="notice" style={{ marginTop: 0 }}>
+              运维平台「{report.tickets.department}」里这些账号有已关工单，但对不上本部门成员，工单没算进去：{report.tickets.unmatched.join('、')}。
+              成员名字要和运维平台的账号名一样（或是它的开头，如「王智」对「王智智」）。
+            </div>
+          )}
+          {report.tickets?.commentSource === 'none' && (
+            <div className="notice" style={{ marginTop: 0 }}>运维平台的凭证读不到工单留言，「超过 SLA 且期间没有进度更新」这次没自动扣，有的话请在「录入」里补。</div>
+          )}
+          {report.tickets?.commentSource === 'events' && (
+            <div className="notice" style={{ marginTop: 0 }}>运维平台的凭证看不到工单留言内容，「超过 SLA 且期间没有进度更新」按处理人有没有留过言判断（只写「处理中」的也当更新了），漏掉的请在「录入」里补。</div>
+          )}
+          {summary.collabAvg != null && summary.collabAvg > (report.rules?.supervisor?.collabAvgMax ?? 7) && (
+            <div className="notice error" style={{ marginTop: 0 }}>
+              「协作与工作表现」全组平均 {summary.collabAvg} 分，超过了标准规定的 {report.rules?.supervisor?.collabAvgMax ?? 7} 分（同一主管给团队打的平均分不超过 {report.rules?.supervisor?.collabAvgMax ?? 7} 分）。
+            </div>
+          )}
           <div className="panel" style={{ padding: 0, overflow: 'hidden' }}>
             {report.template === 'cs'
               ? <CsTable results={report.results as CsResult[]} rules={report.rules} onExempt={live ? setExempt : undefined} />

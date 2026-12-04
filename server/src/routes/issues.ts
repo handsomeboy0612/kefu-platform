@@ -23,8 +23,8 @@ interface IssueRow {
 }
 
 const json = <T>(v: unknown, d: T): T => (v == null ? d : typeof v === 'string' ? (JSON.parse(v) as T) : (v as T))
-/** AI 只会判 resolved / unresolved / unknown；交接完整 handed、交接不完整 handed_part 由主管标（闭环率按 0.8 / 0.4 算） */
-const STATUS = ['resolved', 'unresolved', 'unknown', 'handed', 'handed_part']
+/** AI 判 resolved / unresolved / ticketed（已转运维平台工单）/ unknown；handed / handed_part 是以前主管标的交接（闭环率按 0.8 / 0.4 算） */
+const STATUS = ['resolved', 'unresolved', 'ticketed', 'unknown', 'handed', 'handed_part']
 
 async function groupDept(req: FastifyRequest): Promise<Department> {
   const dept = await resolveDepartment(req, (req.query as { dept?: string }).dept)
@@ -201,7 +201,7 @@ export async function issueRoutes(app: FastifyInstance): Promise<void> {
       p.weighted += dw * (full ? 0.5 : 1)
       if (x.status === 'resolved') p.resolved++
       else if (x.status === 'unresolved') p.unresolved++
-      else if (x.status === 'handed' || x.status === 'handed_part') p.handed++
+      else if (x.status === 'handed' || x.status === 'handed_part' || x.status === 'ticketed') p.handed++
       else p.unknown++
       const cv = P ? closureValue(P, String(x.status)) : null
       if (cv !== null) p.closure.push(cv)
@@ -211,7 +211,7 @@ export async function issueRoutes(app: FastifyInstance): Promise<void> {
     const summary = [...people.values()].map((p) => ({
       name: p.name, sysUserId: p.sysUserId, issues: p.issues, weighted: Math.round(p.weighted * 10) / 10,
       resolved: p.resolved, unresolved: p.unresolved, handed: p.handed, handedOut: p.handedOut, unknown: p.unknown,
-      // 闭环率 = 各问题计分之和 ÷ 问题数（解决 1、交接完整 0.8、交接不完整 0.4、没解决 0；判断不了的确认前不算）
+      // 闭环率 = 各问题计分之和 ÷ 问题数（解决 1、交接完整 / 转工单 0.8、交接不完整 0.4、没解决 0；判断不了的不算）
       closureRate: p.closure.length ? Math.round((p.closure.reduce((a, b) => a + b, 0) / p.closure.length) * 1000) / 10 : null,
       avgFirstSec: avg(p.first), avgResolveSec: avg(p.resolve)
     })).sort((a, b) => b.issues - a.issues)

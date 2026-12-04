@@ -42,8 +42,9 @@ export interface CsResult {
   coeff: number
 }
 
+/** 技术支持部各大项；grade / coeff 是 2026-11-26 标准以前生成的报表才有的（每项一个等级） */
 export interface TechPart1 {
-  score: number; base: number; bonus: number; deduction: number; grade: string; coeff: number; transitionApplied: boolean
+  score: number; base: number; bonus: number; deduction: number; grade?: string; coeff?: number; capped?: boolean; transitionApplied: boolean
   items: Record<'sessions' | 'firstResp' | 'avgResp' | 'satisfaction' | 'aiQuality' | 'replyRate', KpiItem>
   sessionCnt: number; teamAvgCnt: number; avgResponseSec: number; avgReplySec: number; respNoData: boolean
   avgStar: number; usedStar: number | null; teamStar: number | null; scoredCnt: number; badReviewDeducted: number
@@ -52,17 +53,26 @@ export interface TechPart1 {
 }
 
 export interface TechPart2 {
-  score: number; base: number; bonus: number; praise: number; deduction: number; grade: string; coeff: number
+  score: number; base: number; bonus: number; praise: number; deduction: number; grade?: string; coeff?: number; capped?: boolean
   items: Record<'solved' | 'firstResp' | 'avgResp' | 'timeliness' | 'closure' | 'satisfaction', KpiItem>
   threadCnt: number; roomCnt: number; teamAvgCnt: number; avgFirstSec: number | null; avgReplySec: number | null
   /** ai = 按群问题算；2026-11-26 以前生成的报表没有这个字段，是按时间切段算的 */
   source?: 'ai'
-  weightedCnt?: number; resolvedCnt?: number; unresolvedCnt?: number; handedCnt?: number; unknownCnt?: number; handedOutCnt?: number
+  weightedCnt?: number; resolvedCnt?: number; unresolvedCnt?: number; handedCnt?: number; ticketedCnt?: number; unknownCnt?: number; handedOutCnt?: number
   feedback?: { complaint: number; mild: number; praise: number }
   autoIgnored1h?: number; autoIgnored2h?: number; autoHandoverMiss?: number
   closureRate?: number | null; avgResolveSec?: number | null
 }
 
+export interface TechPart3 {
+  score: number; base: number; deduction: number; capped: boolean
+  items: Record<'volume' | 'sla' | 'firstPass', KpiItem>
+  ticketCnt: number; weightedCnt: number; teamAvgCnt: number; finalCnt: number; transferredOutCnt: number
+  slaMet: number; slaTotal: number; passCnt: number; submitCnt: number
+  byPriority: Record<string, number>; customerCnt: number; overdueNoUpdate: string[]; opsName: string
+}
+
+/** 下面带 ? 的是 2026-11-26 标准起才有的；以前生成的报表没有（按旧规则：两大项 + 10 分制主管评分 + 每项等级） */
 export interface TechResult {
   sysUserId: number
   name: string
@@ -70,16 +80,29 @@ export interface TechResult {
   isNight: boolean
   p1: TechPart1 | null
   p2: TechPart2 | null
+  p3?: TechPart3 | null
+  p1Used?: number
+  p2Used?: number
+  p3Used?: number | null
+  weights?: { p1: number; p2: number; p3: number }
+  attendanceScore?: number
+  collabScore?: number
   supervisorScore: number
   supervisorNote: string
   supervisorDefaulted: boolean
   finalScore: number
+  coeff?: number
+  violationCapped?: boolean
+  starEligible?: boolean
   star: boolean
+  starMissing?: string[]
 }
 
 export interface ManualEntry {
-  supervisorScore?: number
+  attendanceScore?: number
+  collabScore?: number
   supervisorNote?: string
+  starNominated?: boolean
   p1Complaints?: number
   p1UnresolvedBad?: number
   p1Violation?: boolean
@@ -90,7 +113,11 @@ export interface ManualEntry {
   p2Ignored2h?: number
   p2HandoverMiss?: number
   p2WrongInfo?: number
+  p2MissedTicket?: number
   p2Violation?: boolean
+  p3OverdueNoUpdate?: number
+  p3DelayLoss?: number
+  p3Evasive?: number
 }
 
 export interface KpiReport {
@@ -103,6 +130,8 @@ export interface KpiReport {
   excluded: Array<{ sysUserId: number; name: string; reason: string }>
   month: string
   replyUncached: number
+  /** 技术支持部第三项的工单来源（2026-11-26 标准起） */
+  tickets?: { configured: boolean; department: string; unmatched: string[]; commentSource?: '' | 'ticket' | 'events' | 'none' }
   createdAt: number
   createdBy: string
 }
