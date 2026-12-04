@@ -10,7 +10,8 @@ import CsTable from './CsTable'
 import TechTable from './TechTable'
 import ExemptModal, { type ExemptTarget } from './ExemptModal'
 import ManualModal from './ManualModal'
-import { pct, type CsResult, type KpiReport, type ManualEntry, type TechResult } from './types'
+import AdjustModal from './AdjustModal'
+import { pct, type AdjustField, type CsResult, type KpiReport, type ManualEntry, type TechResult } from './types'
 
 interface SnapshotMeta { id: number; begin: number; end: number; createdBy: string; createdAt: number; count: number }
 interface Coverage { total: number; scored: number; eligible: number }
@@ -47,14 +48,24 @@ function exportCsv(report: KpiReport, deptName: string): void {
         r.p1 && r.p1.avgStar >= 0 ? r.p1.avgStar : '', r.p1 ? pct(r.p1.replyRate) : '', r.p1?.aiAvgScore ?? '', r.p2?.score ?? '', r.p2?.grade ?? '',
         r.p2?.threadCnt ?? '', r.p2?.closureRate == null ? '' : `${r.p2.closureRate}%`, r.supervisorScore, r.supervisorNote, r.finalScore, r.star ? '是' : ''])
     } else {
-      head = ['排名', '客服', '班次', '第一项', '第一项权重', '接待量', '星级均分', '回复率', 'AI均分', '第二项', '第二项权重', '群问题数', '闭环率',
-        '第三项', '第三项权重', '已关工单', 'SLA达成', '一次通过', '出勤与守纪', '协作与工作表现', '主管评分', '主管评语', '总KPI', '绩效工资系数', '卓越之星']
+      // 每一格：原系统分、调整后的分、调整理由（没改过的调整分和理由留空）
+      const adj = (r: TechResult, f: AdjustField, sys: number | null | undefined): unknown[] => {
+        const a = r.adjust?.[f]
+        return [a ? a.system : sys ?? '不计', a ? a.score : '', a ? `${a.reason}（${a.by} ${fmtTime(a.at).slice(0, 16)}）` : '']
+      }
+      head = ['排名', '客服', '班次',
+        '第一项原分', '第一项调整分', '第一项调整理由', '第一项权重', '接待量', '星级均分', '回复率', 'AI均分',
+        '第二项原分', '第二项调整分', '第二项调整理由', '第二项权重', '群问题数', '闭环率',
+        '第三项原分', '第三项调整分', '第三项调整理由', '第三项权重', '已关工单', 'SLA达成', '一次通过',
+        '出勤与守纪', '协作与工作表现', '主管评分原分', '主管评分调整分', '主管评分调整理由', '主管评语',
+        '总KPI原分', '总KPI调整分', '总KPI调整理由', '总KPI（最终）', '绩效工资系数', '卓越之星']
       rows = (report.results as TechResult[]).map((r, i) => [i + 1, r.name, r.shiftLabel,
-        r.p1Used ?? '', `${r.weights?.p1 ?? ''}%`, r.p1?.sessionCnt ?? 0, r.p1 && r.p1.avgStar >= 0 ? r.p1.avgStar : '', r.p1 ? pct(r.p1.replyRate) : '', r.p1?.aiAvgScore ?? '',
-        r.p2Used ?? '', `${r.weights?.p2 ?? ''}%`, r.p2?.threadCnt ?? 0, r.p2?.closureRate == null ? '' : `${r.p2.closureRate}%`,
-        r.p3Used ?? '不计', `${r.weights?.p3 ?? 0}%`, r.p3?.ticketCnt ?? 0, r.p3?.slaTotal ? `${r.p3.slaMet}/${r.p3.slaTotal}` : '', r.p3?.submitCnt ? `${r.p3.passCnt}/${r.p3.submitCnt}` : '',
-        r.attendanceScore ?? '', r.collabScore ?? '', r.supervisorScore, r.supervisorNote, r.finalScore, r.coeff == null ? '' : `${r.coeff}%`,
-        r.star ? '是' : r.starEligible ? '够门槛（未提名）' : ''])
+        ...adj(r, 'p1', r.system?.p1 ?? r.p1Used), `${r.weights?.p1 ?? ''}%`, r.p1?.sessionCnt ?? 0, r.p1 && r.p1.avgStar >= 0 ? r.p1.avgStar : '', r.p1 ? pct(r.p1.replyRate) : '', r.p1?.aiAvgScore ?? '',
+        ...adj(r, 'p2', r.system?.p2 ?? r.p2Used), `${r.weights?.p2 ?? ''}%`, r.p2?.threadCnt ?? 0, r.p2?.closureRate == null ? '' : `${r.p2.closureRate}%`,
+        ...adj(r, 'p3', r.system ? r.system.p3 : r.p3Used), `${r.weights?.p3 ?? 0}%`, r.p3?.ticketCnt ?? 0, r.p3?.slaTotal ? `${r.p3.slaMet}/${r.p3.slaTotal}` : '', r.p3?.submitCnt ? `${r.p3.passCnt}/${r.p3.submitCnt}` : '',
+        r.attendanceScore ?? '', r.collabScore ?? '', ...adj(r, 'supervisor', r.system?.supervisor ?? r.supervisorScore), r.supervisorNote,
+        ...adj(r, 'total', r.system?.total ?? r.finalScore), r.finalScore, r.coeff == null ? '' : `${r.coeff}%`,
+        r.star ? '是' : r.starEligible ? '可提名' : ''])
     }
   }
   const csv = '﻿' + [head, ...rows].map((r) => r.map(esc).join(',')).join('\r\n')
@@ -78,6 +89,7 @@ const KpiPage: React.FC = () => {
   const [manualFor, setManualFor] = useState<TechResult | null>(null)
   const [manual, setManual] = useState<Record<string, ManualEntry>>({})
   const [detail, setDetail] = useState<SessionItem | null>(null)
+  const [adjustFor, setAdjustFor] = useState<{ r: TechResult; field: AdjustField } | null>(null)
 
   const begin = startOfDay(range[0])
   const end = endOfDay(range[1])
@@ -240,6 +252,12 @@ const KpiPage: React.FC = () => {
             </div>
             <Button style={{ marginLeft: 'auto' }} onClick={() => exportCsv(report, dept.name)}>导出 Excel（CSV）</Button>
           </div>
+          {report.tickets?.error && (
+            <div className="notice error" style={{ marginTop: 0 }}>
+              第三项 · 工单处理这次没算：从运维平台拉工单失败（{report.tickets.error}）。所有人按「没有工单」处理，权重平均分给第一、二项。
+              处理好后重新生成这个时段的报表即可。
+            </div>
+          )}
           {report.tickets && !report.tickets.configured && (
             <div className="notice error" style={{ marginTop: 0 }}>还没配置运维平台（设置 → 数据源与 AI → 运维平台），第三项 · 工单处理没算：所有人按「没有工单」处理，它的权重平均分给第一、二项。</div>
           )}
@@ -263,9 +281,15 @@ const KpiPage: React.FC = () => {
           <div className="panel" style={{ padding: 0, overflow: 'hidden' }}>
             {report.template === 'cs'
               ? <CsTable results={report.results as CsResult[]} rules={report.rules} onExempt={live ? setExempt : undefined} />
-              : <TechTable results={report.results as TechResult[]} rules={report.rules} onExempt={live ? setExempt : undefined} onManual={live ? (r) => void openManual(r) : undefined} />}
+              : <TechTable results={report.results as TechResult[]} rules={report.rules} onExempt={live ? setExempt : undefined} onManual={live ? (r) => void openManual(r) : undefined}
+                  onAdjust={(r, field) => setAdjustFor({ r, field })} />}
           </div>
-          {!live && <div className="form-hint" style={{ margin: 0 }}>历史报表只能看；要剔除差评、改人工录入，请重新生成这个时段的报表。</div>}
+          {report.template === 'tech' && (report.results as TechResult[]).some((r) => r.weights) && (
+            <div className="form-hint" style={{ margin: 0 }}>
+              每一格分数旁边的「改分」可以手动改分（要写理由），改完总 KPI、系数、卓越之星自动重算，标「已调整」、原分保留，可以恢复系统分；改分按时段单独保存，重新生成同一时段的报表不会覆盖。
+            </div>
+          )}
+          {!live && <div className="form-hint" style={{ margin: 0 }}>历史报表的剔除差评、人工录入要重新生成这个时段的报表才能改。</div>}
         </div>
       )}
 
@@ -288,6 +312,10 @@ const KpiPage: React.FC = () => {
           rules={report.rules}
           onClose={(saved) => { setManualFor(null); if (saved) recalc() }}
         />
+      )}
+      {adjustFor && report && (
+        <AdjustModal deptCode={dept.code} report={report} target={adjustFor}
+          onClose={(updated) => { setAdjustFor(null); if (updated) { setReport(updated); loadSnapshots() } }} />
       )}
       <SessionDrawer deptCode={dept.code} session={detail} onClose={() => setDetail(null)} />
     </div>

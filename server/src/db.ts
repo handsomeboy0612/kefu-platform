@@ -360,6 +360,39 @@ const SCHEMA: string[] = [
     created_by     VARCHAR(64)  NOT NULL DEFAULT '',
     created_at     BIGINT       NOT NULL,
     UNIQUE KEY uk_range (department_id, range_begin, range_end)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+  // 主管手动改分（技术支持部）：按「部门 + 报表时段 + 人 + 哪一格」存，重新生成同一时段的报表不覆盖；
+  // field = p1 / p2 / p3 / supervisor / total
+  `CREATE TABLE IF NOT EXISTS kpi_overrides (
+    department_id  INT UNSIGNED NOT NULL,
+    range_begin    BIGINT       NOT NULL,
+    range_end      BIGINT       NOT NULL,
+    sys_user_id    BIGINT       NOT NULL,
+    field          VARCHAR(16)  NOT NULL,
+    score          DECIMAL(6,1) NOT NULL,
+    reason         VARCHAR(500) NOT NULL,
+    updated_by     VARCHAR(64)  NOT NULL DEFAULT '',
+    updated_at     BIGINT       NOT NULL,
+    PRIMARY KEY (department_id, range_begin, range_end, sys_user_id, field)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+  // 改分留痕：每次改 / 恢复一条，记改前改后、当时的系统分、理由、谁、什么时候
+  `CREATE TABLE IF NOT EXISTS kpi_override_logs (
+    id             BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    department_id  INT UNSIGNED NOT NULL,
+    range_begin    BIGINT       NOT NULL,
+    range_end      BIGINT       NOT NULL,
+    sys_user_id    BIGINT       NOT NULL,
+    field          VARCHAR(16)  NOT NULL,
+    action         VARCHAR(8)   NOT NULL,           -- set / clear
+    system_score   DECIMAL(6,1) NULL,
+    before_score   DECIMAL(6,1) NULL,
+    after_score    DECIMAL(6,1) NULL,
+    reason         VARCHAR(500) NOT NULL DEFAULT '',
+    created_by     VARCHAR(64)  NOT NULL DEFAULT '',
+    created_at     BIGINT       NOT NULL,
+    KEY idx_range (department_id, range_begin, range_end, sys_user_id)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
 ]
 

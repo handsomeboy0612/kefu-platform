@@ -212,12 +212,9 @@ export const TECH_DEFAULT_RULES: TechRules = {
     deduction: { overdueNoUpdate: 3, delayLoss: 5, evasive: 3, cap: 10 }
   },
   supervisor: { attendanceMax: 10, attendanceDefault: 10, collabMax: 10, collabDefault: 6, collabAvgMax: 7 },
-  // 标准只写了「85 分以上 100%，低于 85 逐档下调、每档差 5%，以月度考核表为准」；默认按每 5 分一档，主管可以按考核表改
+  // 按工单 TK-20261204-0026：85 分及以上 100%、75~84 95%、65~74 90%、60~64 85%、60 以下 80%
   coefficient: {
-    tiers: [
-      { min: 85, percent: 100 }, { min: 80, percent: 95 }, { min: 75, percent: 90 }, { min: 70, percent: 85 },
-      { min: 65, percent: 80 }, { min: 60, percent: 75 }, { min: 0, percent: 70 }
-    ],
+    tiers: [{ min: 85, percent: 100 }, { min: 75, percent: 95 }, { min: 65, percent: 90 }, { min: 60, percent: 85 }, { min: 0, percent: 80 }],
     violationMax: 90
   },
   star: { partMin: 80, totalMin: 90, collabMin: 9 }

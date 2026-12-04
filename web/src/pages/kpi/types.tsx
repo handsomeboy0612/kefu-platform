@@ -96,7 +96,17 @@ export interface TechResult {
   starEligible?: boolean
   star: boolean
   starMissing?: string[]
+  starNominated?: boolean
+  complaints?: number
+  violation?: boolean
+  /** 系统算的分（主管改分前）；adjust = 主管改过的格子 */
+  system?: { p1: number; p2: number; p3: number | null; supervisor: number; total: number }
+  adjust?: Partial<Record<AdjustField, { score: number; system: number; reason: string; by: string; at: number }>>
 }
+
+/** 主管可以改分的格子 */
+export type AdjustField = 'p1' | 'p2' | 'p3' | 'supervisor' | 'total'
+export const ADJUST_NAME: Record<AdjustField, string> = { p1: '第一项 · 客服接待', p2: '第二项 · 对公群', p3: '第三项 · 工单处理', supervisor: '主管评分', total: '总 KPI' }
 
 export interface ManualEntry {
   attendanceScore?: number
@@ -131,7 +141,7 @@ export interface KpiReport {
   month: string
   replyUncached: number
   /** 技术支持部第三项的工单来源（2026-11-26 标准起） */
-  tickets?: { configured: boolean; department: string; unmatched: string[]; commentSource?: '' | 'ticket' | 'events' | 'none' }
+  tickets?: { configured: boolean; error?: string; department: string; unmatched: string[]; commentSource?: '' | 'ticket' | 'events' | 'none' }
   createdAt: number
   createdBy: string
 }

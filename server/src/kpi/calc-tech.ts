@@ -139,6 +139,13 @@ export interface TechKpiResult {
   star: boolean
   /** 没过门槛的原因 */
   starMissing: string[]
+  starNominated: boolean
+  /** 当月有效投诉次数（第一项 + 第二项，含群里 AI 标出的）、有没有违规话术 / 泄露信息：卓越之星和系数要用 */
+  complaints: number
+  violation: boolean
+  /** 系统算的分（主管改分前）；adjust = 主管改过的格子（改后分、改前分、理由、谁、什么时候） */
+  system?: { p1: number; p2: number; p3: number | null; supervisor: number; total: number }
+  adjust?: Partial<Record<OverrideField, { score: number; system: number; reason: string; by: string; at: number }>>
   loginSec: number
   onlineSec: number
   busySec: number
@@ -506,6 +513,56 @@ function calcPart3(R: TechRules, m: ManualEntry, tickets: Tickets, opsName: stri
   }
 }
 
+/** 主管可以改分的格子 */
+export type OverrideField = 'p1' | 'p2' | 'p3' | 'supervisor' | 'total'
+export const OVERRIDE_FIELDS: OverrideField[] = ['p1', 'p2', 'p3', 'supervisor', 'total']
+export interface ScoreOverride { sysUserId: number; field: OverrideField; score: number; reason: string; by: string; at: number }
+
+/** 卓越之星门槛和绩效工资系数（按当前的各项得分、总分算；主管改分后重算） */
+function finish(R: TechRules, r: TechKpiResult): TechKpiResult {
+  const { coeff, violationCapped } = coefficientOf(R, r.finalScore, r.violation)
+  const S = R.star
+  const starMissing: string[] = []
+  if (r.finalScore < S.totalMin) starMissing.push(`总分不到 ${S.totalMin}`)
+  if (r.p1Used < S.partMin) starMissing.push(`第一项不到 ${S.partMin}`)
+  if (r.p2Used < S.partMin) starMissing.push(`第二项不到 ${S.partMin}`)
+  if (r.p3Used !== null && r.p3Used < S.partMin) starMissing.push(`第三项不到 ${S.partMin}`)
+  if (r.collabScore < S.collabMin) starMissing.push(`协作与工作表现不到 ${S.collabMin}`)
+  if (r.complaints > 0) starMissing.push('当月有有效投诉')
+  if (r.violation) starMissing.push('当月有违规话术 / 泄露信息')
+  const starEligible = starMissing.length === 0
+  return { ...r, coeff, violationCapped, starEligible, starMissing, star: starEligible && r.starNominated }
+}
+
+/**
+ * 套上主管改分：改了第一 / 二 / 三项或主管评分，总 KPI 按改后的分重算；改了总 KPI 就用改的。系数、卓越之星按改后的分重算。
+ * 可以反复套（始终从 system 里的系统分出发）。第三项没工单（不计分）的人不能改第三项。
+ */
+export function applyOverrides(R: TechRules, results: TechKpiResult[], ovs: ScoreOverride[]): TechKpiResult[] {
+  return results.map((r0) => {
+    const sys = r0.system ?? { p1: r0.p1Used, p2: r0.p2Used, p3: r0.p3Used, supervisor: r0.supervisorScore, total: r0.finalScore }
+    const mine = ovs.filter((o) => o.sysUserId === r0.sysUserId)
+    const adjust: NonNullable<TechKpiResult['adjust']> = {}
+    const val = (f: OverrideField, systemVal: number): number => {
+      const o = mine.find((x) => x.field === f)
+      if (!o) return systemVal
+      adjust[f] = { score: o.score, system: systemVal, reason: o.reason, by: o.by, at: o.at }
+      return o.score
+    }
+    const p1Used = val('p1', sys.p1)
+    const p2Used = val('p2', sys.p2)
+    const p3Used = sys.p3 === null ? null : val('p3', sys.p3)
+    const supervisorScore = val('supervisor', sys.supervisor)
+    const w = r0.weights
+    const computed = r1((p1Used * w.p1 + p2Used * w.p2 + (p3Used ?? 0) * w.p3) / 100 + supervisorScore)
+    const finalScore = val('total', computed)
+    const r: TechKpiResult = { ...r0, system: sys, p1Used, p2Used, p3Used, supervisorScore, finalScore }
+    if (Object.keys(adjust).length) r.adjust = adjust
+    else delete r.adjust
+    return finish(R, r)
+  }).sort((a, b) => b.finalScore - a.finalScore)
+}
+
 /** 绩效工资系数（%）：按总分从高到低匹配；违规当月最高 violationMax% */
 export function coefficientOf(R: TechRules, score: number, violation: boolean): { coeff: number; violationCapped: boolean } {
   const tiers = [...R.coefficient.tiers].sort((a, b) => b.min - a.min)
@@ -583,17 +640,6 @@ export function calcTech(
 
     const violation = !!m.p1Violation || !!m.p2Violation
     const complaints = (m.p1Complaints || 0) + (m.p2Complaints || 0) + fb.complaint
-    const { coeff, violationCapped } = coefficientOf(R, finalScore, violation)
-    const S = R.star
-    const starMissing: string[] = []
-    if (finalScore < S.totalMin) starMissing.push(`总分不到 ${S.totalMin}`)
-    if (p1Used < S.partMin) starMissing.push(`第一项不到 ${S.partMin}`)
-    if (p2Used < S.partMin) starMissing.push(`第二项不到 ${S.partMin}`)
-    if (p3 && p3.score < S.partMin) starMissing.push(`第三项不到 ${S.partMin}`)
-    if (collabScore < S.collabMin) starMissing.push(`协作与工作表现不到 ${S.collabMin}`)
-    if (complaints > 0) starMissing.push('当月有有效投诉')
-    if (violation) starMissing.push('当月有违规话术 / 泄露信息')
-    const starEligible = starMissing.length === 0
     const online = d.online[key]
     return {
       sysUserId: uid,
@@ -607,15 +653,14 @@ export function calcTech(
       supervisorNote: m.supervisorNote || '',
       supervisorDefaulted: m.attendanceScore == null && m.collabScore == null,
       finalScore,
-      coeff, violationCapped,
-      starEligible,
-      star: starEligible && !!m.starNominated,
-      starMissing,
+      // 系数、卓越之星下面 finish 里算
+      coeff: 0, violationCapped: false, starEligible: false, star: false, starMissing: [],
+      starNominated: !!m.starNominated, complaints, violation,
       loginSec: online?.login_duration || 0,
       onlineSec: online?.online_duration || 0,
       busySec: online?.busy_duration || 0
     }
-  }).sort((a, b) => b.finalScore - a.finalScore)
+  }).map((r) => finish(R, r)).sort((a, b) => b.finalScore - a.finalScore)
 }
 
 // ─── 单个群问题的评分明细（群问题详情里显示，像网页会话的 AI 质检那样一项项列出来） ───

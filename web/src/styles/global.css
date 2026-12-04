@@ -1163,7 +1163,8 @@ a.app-nav-item { text-decoration: none; }
 .kpi-cell-sub { font-size: 12px; color: var(--app-text-3); line-height: 1.6; }
 .kpi-total { font-size: 20px; font-weight: 600; color: var(--app-blue); }
 .kpi-part { display: flex; flex-direction: column; gap: 4px; }
-.kpi-part-head { display: flex; align-items: center; gap: 8px; }
+.kpi-part-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.kpi-adjust { font-size: 12px; }
 .kpi-items { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--app-text-2); }
 .kpi-items b { font-weight: 600; color: var(--app-text-1); }
 .kpi-items .na { color: var(--app-text-3); }

@@ -9,7 +9,7 @@ import { deptProjectId } from '../members'
 import { defaultRules, getRules, normalizeRules, resetRules, saveRules, type CsRules, type ManualEntry, type TechRules } from '../kpi/rules'
 import { loadInputs, SsReportError } from '../kpi/inputs'
 import { calcCs } from '../kpi/calc-cs'
-import { calcTech, type GroupStats } from '../kpi/calc-tech'
+import { applyOverrides, calcTech, OVERRIDE_FIELDS, type GroupStats, type OverrideField, type ScoreOverride, type TechKpiResult } from '../kpi/calc-tech'
 import { confirmedFeedback, coverage, issueStats } from '../kpi/data'
 import { refreshIssueSessions } from '../issues/sessions'
 import { getDeptSetting, isSectionConfigured } from '../settings'
@@ -59,23 +59,35 @@ async function loadGroupStats(dept: Department, projectId: string, begin: number
 
 /**
  * 第三项 · 工单处理：从运维平台拉时段里关单的工单，按名字对上本部门成员。
- * 运维平台没配置 → 返回 null（第三项按 0 张处理，页面提示）；配置了但拉不到 → 报错，不生成报表。
+ * 运维平台没配置 → load = null（第三项按 0 张处理，页面提示）；
+ * 配置了但拉不到（如运维平台的 IP 白名单拦了）→ 报表照样生成，第三项不算，error 里写原因、页面醒目提示（不让第三项卡住整张报表）。
  */
-async function loadTickets(dept: Department, projectId: string, R: TechRules, begin: number, end: number): Promise<TicketLoad | null> {
+async function loadTickets(dept: Department, projectId: string, R: TechRules, begin: number, end: number): Promise<{ load: TicketLoad | null; error: string }> {
   const cfg = await getDeptSetting(dept.code, 'ops')
-  if (!isSectionConfigured('ops', cfg)) return null
+  if (!isSectionConfigured('ops', cfg)) return { load: null, error: '' }
   let data
   try {
     data = await fetchOpsData(cfg, begin, end)
   } catch (err) {
-    throw new HttpError(502, `从运维平台拉工单失败：${describeFetchError(err)}`)
+    return { load: null, error: describeFetchError(err) }
   }
   const members = await query<{ sys_user_id: number; nickname: string }>(
     'SELECT sys_user_id, nickname FROM members WHERE project_id = ? AND department_id = ?', [projectId, dept.id]
   )
   const map = matchOpsUsers(members.map((m) => ({ sysUserId: Number(m.sys_user_id), nickname: m.nickname })), data.users)
-  return ticketCredits(R.part3, data, map, new Map(members.map((m) => [Number(m.sys_user_id), m.nickname])))
+  return { load: ticketCredits(R.part3, data, map, new Map(members.map((m) => [Number(m.sys_user_id), m.nickname]))), error: '' }
 }
+
+/** 这个时段的主管改分（重新生成同一时段的报表时套上，不会被覆盖） */
+async function getOverrides(deptId: number, begin: number, end: number): Promise<ScoreOverride[]> {
+  const rows = await query<{ sys_user_id: number; field: string; score: string; reason: string; updated_by: string; updated_at: number }>(
+    'SELECT sys_user_id, field, score, reason, updated_by, updated_at FROM kpi_overrides WHERE department_id = ? AND range_begin = ? AND range_end = ?',
+    [deptId, begin, end]
+  )
+  return rows.map((r) => ({ sysUserId: Number(r.sys_user_id), field: r.field as OverrideField, score: Number(r.score), reason: r.reason, by: r.updated_by, at: Number(r.updated_at) }))
+}
+
+const FIELD_NAME: Record<OverrideField, string> = { p1: '第一项', p2: '第二项', p3: '第三项', supervisor: '主管评分', total: '总 KPI' }
 
 /** 检查会话属于本部门客服 */
 async function ownSession(deptId: number, projectId: string, sessionId: string): Promise<void> {
@@ -140,13 +152,20 @@ export async function kpiRoutes(app: FastifyInstance): Promise<void> {
     }
     const month = monthOf(begin)
     let tickets: TicketLoad | null = null
+    let ticketError = ''
+    let ticketConfigured = false
     let results
     if (dept.kpiTemplate === 'tech') {
-      tickets = await loadTickets(dept, projectId, rules as TechRules, begin, end)
+      const t = await loadTickets(dept, projectId, rules as TechRules, begin, end)
+      tickets = t.load
+      ticketError = t.error
+      ticketConfigured = !!t.load || !!t.error
       results = calcTech(
         rules as TechRules, inputs, await getManual(dept.id, month), await loadGroupStats(dept, projectId, begin, end),
         dept.groupChat ? await confirmedFeedback(projectId, dept.id, begin, end) : {}, tickets?.stats || {}
       )
+      // 主管改过的分照样套上（改分按时段单独存，重新生成不覆盖）
+      results = applyOverrides(rules as TechRules, results, await getOverrides(dept.id, begin, end))
     } else {
       results = calcCs(rules as CsRules, inputs)
     }
@@ -154,7 +173,7 @@ export async function kpiRoutes(app: FastifyInstance): Promise<void> {
     const payload = {
       results, excluded: inputs.excluded, month, replyUncached: uncached,
       // 第三项的来源：没配置运维平台时 configured = false；unmatched = 有工单但对不上本部门成员的运维平台账号
-      ...(dept.kpiTemplate === 'tech' ? { tickets: { configured: !!tickets, department: tickets?.department || '', unmatched: tickets?.unmatched || [], commentSource: tickets?.commentSource || '' } } : {})
+      ...(dept.kpiTemplate === 'tech' ? { tickets: { configured: ticketConfigured, error: ticketError, department: tickets?.department || '', unmatched: tickets?.unmatched || [], commentSource: tickets?.commentSource || '' } } : {})
     }
 
     const t = now()
@@ -276,6 +295,90 @@ export async function kpiRoutes(app: FastifyInstance): Promise<void> {
     }
     await audit(req, body.exempt ? 'kpi_exempt' : 'kpi_unexempt', `${kind}:${sessionId}`, null, dept.id)
     return { success: true }
+  })
+
+  // ─── 技术支持部主管改分 ─────────────────────────
+  /**
+   * 改一格分 / 恢复系统分（score = null）。只有本部门主管和总管理员能改（resolveDepartment 管）；
+   * 改的是这个时段的报表：改完把快照里的结果按全部改分重算一遍（总 KPI、系数、卓越之星跟着变）再存回去。
+   */
+  app.put('/api/kpi/override', async (req) => {
+    const dept = await resolveDepartment(req, (req.query as { dept?: string }).dept)
+    if (dept.kpiTemplate !== 'tech') throw new HttpError(400, '本部门的考核规则不能手动改分')
+    const body = (req.body || {}) as { begin?: number; end?: number; sysUserId?: number; field?: string; score?: number | string | null; reason?: string }
+    const { begin, end } = parseRange(body.begin, body.end)
+    const uid = Number(body.sysUserId)
+    const field = String(body.field || '') as OverrideField
+    if (!uid || !OVERRIDE_FIELDS.includes(field)) throw new HttpError(400, '参数不对')
+    const [snap] = await query<{ id: number; rules: unknown; results: unknown }>(
+      'SELECT id, rules, results FROM kpi_snapshots WHERE department_id = ? AND range_begin = ? AND range_end = ?', [dept.id, begin, end]
+    )
+    if (!snap) throw new HttpError(404, '这个时段还没有生成报表，先生成再改分')
+    const parse = <T>(v: unknown): T => (typeof v === 'string' ? JSON.parse(v) : v) as T
+    const R = parse<TechRules>(snap.rules)
+    const payload = parse<{ results: TechKpiResult[] }>(snap.results)
+    if (!R?.supervisor || !payload.results.some((x) => x.weights)) throw new HttpError(400, '这是按旧标准生成的报表，不能改分；请按新规则重新生成这个时段的报表')
+    const person = payload.results.find((x) => x.sysUserId === uid)
+    if (!person) throw new HttpError(404, '报表里没有这个人')
+    const sys = person.system ?? { p1: person.p1Used, p2: person.p2Used, p3: person.p3Used, supervisor: person.supervisorScore, total: person.finalScore }
+    if (field === 'p3' && sys.p3 === null) throw new HttpError(400, '这个人本期没有已关工单，第三项不计分，不能改')
+    const shown: Record<OverrideField, number | null> = { p1: person.p1Used, p2: person.p2Used, p3: person.p3Used, supervisor: person.supervisorScore, total: person.finalScore }
+    const before = shown[field]
+    const systemScore = person.adjust?.[field]?.system ?? (field === 'total' ? person.finalScore : (sys as Record<string, number | null>)[field])
+    const t = now()
+    const by = req.user!.username
+    const clear = body.score === null || body.score === undefined || body.score === ''
+    const reason = String(body.reason || '').trim().slice(0, 500)
+    if (clear) {
+      await execute('DELETE FROM kpi_overrides WHERE department_id = ? AND range_begin = ? AND range_end = ? AND sys_user_id = ? AND field = ?', [dept.id, begin, end, uid, field])
+    } else {
+      const score = Math.round(Number(body.score) * 10) / 10
+      const max = field === 'supervisor' ? R.total.supervisorMax : 110
+      if (!Number.isFinite(score) || score < 0 || score > max) throw new HttpError(400, `${FIELD_NAME[field]}要在 0 ~ ${max} 之间`)
+      if (reason.length < 2) throw new HttpError(400, '改分要写理由')
+      await execute(
+        `INSERT INTO kpi_overrides (department_id, range_begin, range_end, sys_user_id, field, score, reason, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE score = VALUES(score), reason = VALUES(reason), updated_by = VALUES(updated_by), updated_at = VALUES(updated_at)`,
+        [dept.id, begin, end, uid, field, score, reason, by, t]
+      )
+    }
+    const after = clear ? null : Math.round(Number(body.score) * 10) / 10
+    await execute(
+      `INSERT INTO kpi_override_logs (department_id, range_begin, range_end, sys_user_id, field, action, system_score, before_score, after_score, reason, created_by, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [dept.id, begin, end, uid, field, clear ? 'clear' : 'set', systemScore, before, after, reason, by, t]
+    )
+    await audit(req, clear ? 'kpi_override_clear' : 'kpi_override', `${begin}-${end}:${uid}:${field}`, { name: person.name, field: FIELD_NAME[field], before, after, system: systemScore, reason }, dept.id)
+    // 按全部改分重算快照里的结果
+    payload.results = applyOverrides(R, payload.results, await getOverrides(dept.id, begin, end))
+    await execute('UPDATE kpi_snapshots SET results = CAST(? AS JSON) WHERE id = ?', [JSON.stringify(payload), snap.id])
+    const [r] = await query<{ range_begin: number; range_end: number; template: string; rules: unknown; results: unknown; created_by: string; created_at: number }>(
+      'SELECT * FROM kpi_snapshots WHERE id = ?', [snap.id]
+    )
+    return {
+      success: true,
+      data: { template: r.template, begin: Number(r.range_begin), end: Number(r.range_end), rules: parse(r.rules), ...(parse(r.results) as object), createdAt: Number(r.created_at), createdBy: r.created_by }
+    }
+  })
+
+  /** 改分记录（留痕）：某人某时段的全部改动，新的在前 */
+  app.get('/api/kpi/override-logs', async (req) => {
+    const dept = await resolveDepartment(req, (req.query as { dept?: string }).dept)
+    const q = req.query as { begin?: string; end?: string; member?: string }
+    const { begin, end } = parseRange(q.begin, q.end)
+    const rows = await query<{ field: string; action: string; system_score: string | null; before_score: string | null; after_score: string | null; reason: string; created_by: string; created_at: number }>(
+      `SELECT field, action, system_score, before_score, after_score, reason, created_by, created_at FROM kpi_override_logs
+       WHERE department_id = ? AND range_begin = ? AND range_end = ? AND sys_user_id = ? ORDER BY id DESC LIMIT 200`,
+      [dept.id, begin, end, Number(q.member)]
+    )
+    const n = (v: string | null): number | null => (v == null ? null : Number(v))
+    return {
+      success: true,
+      data: rows.map((r) => ({
+        field: r.field, fieldName: FIELD_NAME[r.field as OverrideField] || r.field, action: r.action,
+        system: n(r.system_score), before: n(r.before_score), after: n(r.after_score), reason: r.reason, by: r.created_by, at: Number(r.created_at)
+      }))
+    }
   })
 
   // ─── 技术支持部每月人工录入 ───────────────────────
