@@ -2,14 +2,47 @@
  * 成员接口。
  * - 主管：只看、只改自己部门的成员（班次、参与考核），可以从 SaleSmartly 重新拉取
  * - 总管理员：能看这个项目的全部成员，还能把人分到别的部门
+ * - 没有在线客服的部门（渠道事业部）：成员是总管理员勾选的企业微信员工（/api/members/wecom）
  */
 import type { FastifyInstance } from 'fastify'
-import { audit, HttpError, listDepartments, resolveDepartment } from '../auth'
+import { audit, HttpError, listDepartments, requireAdmin, resolveDepartment } from '../auth'
 import { query, execute, now } from '../db'
 import { deptProjectId, pullMembers, SHIFT_KEYS, SHIFT_LABELS, toView, type MemberRow, type ShiftKey } from '../members'
 import { describeFetchError } from '../services/salesmartly'
+import { setWecomMember, wecomCandidates } from '../wecom-members'
+import { refreshIssueSessions } from '../issues/sessions'
 
 export async function memberRoutes(app: FastifyInstance): Promise<void> {
+  /** 没有在线客服的部门：成员名单 + 本部门群里的企业微信员工（候选人） */
+  app.get('/api/members/wecom', async (req) => {
+    const dept = await resolveDepartment(req, (req.query as { dept?: string }).dept)
+    if (dept.webChat) throw new HttpError(400, `${dept.name}的成员从 SaleSmartly 拉取`)
+    try {
+      return { success: true, data: await wecomCandidates(dept) }
+    } catch (err) {
+      throw new HttpError(502, `从群聊归档服务取员工失败：${describeFetchError(err)}`)
+    }
+  })
+
+  /** 勾上 / 取消一个企业微信员工（只有总管理员能改） */
+  app.put('/api/members/wecom/:userId', async (req) => {
+    requireAdmin(req)
+    const dept = await resolveDepartment(req, (req.query as { dept?: string }).dept)
+    if (dept.webChat) throw new HttpError(400, `${dept.name}的成员从 SaleSmartly 拉取`)
+    const userId = String((req.params as { userId: string }).userId || '')
+    if (!userId) throw new HttpError(400, '没有指定员工')
+    const on = !!(req.body as { member?: boolean } | undefined)?.member
+    let r
+    try {
+      r = await setWecomMember(dept, userId, on, req.user!.username)
+    } catch (err) {
+      throw new HttpError(400, describeFetchError(err))
+    }
+    await audit(req, on ? 'wecom_member_add' : 'wecom_member_remove', `${r.nickname || userId}(${userId})`, { name: r.name }, dept.id)
+    // 群问题按新名单挂到人名下（会话记录、看板用的那份）
+    await refreshIssueSessions(dept).catch((e) => console.error('[issues] 群问题写进会话记录失败', e))
+    return { success: true, data: { member: on, name: r.name } }
+  })
   /** 成员列表。管理员带 scope=all 时返回整个项目（含别的部门、未分配的人） */
   app.get('/api/members', async (req) => {
     const q = req.query as { dept?: string; scope?: string }
@@ -71,10 +104,12 @@ export async function memberRoutes(app: FastifyInstance): Promise<void> {
     }
     if ('departmentCode' in body) {
       if (user.role !== 'admin') throw new HttpError(403, '只有总管理员能把成员分到别的部门')
+      if (!dept.webChat) throw new HttpError(400, `${dept.name}的成员是勾选的企业微信员工，不能分到别的部门`)
       let deptId: number | null = null
       if (body.departmentCode) {
         const target = (await listDepartments()).find((d) => d.code === body.departmentCode)
         if (!target) throw new HttpError(400, '部门不存在')
+        if (!target.webChat) throw new HttpError(400, `${target.name}没有 SaleSmartly，成员在${target.name}的「成员」里勾选企业微信员工`)
         deptId = target.id
       }
       sets.push('department_id = ?')

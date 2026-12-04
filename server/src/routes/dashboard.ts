@@ -10,7 +10,7 @@ import { HttpError, resolveDepartment, type Department } from '../auth'
 import { query } from '../db'
 import { deptProjectId } from '../members'
 import { getRules, TECH_DEFAULT_RULES, type TechRules } from '../kpi/rules'
-import { closureValue } from '../kpi/calc-tech'
+import { threadClosure } from '../kpi/calc-tech'
 import { issueCredits } from '../kpi/data'
 
 const MAX_DAYS = 93
@@ -52,7 +52,7 @@ async function groupBlock(dept: Department, projectId: string, begin: number, en
         if (t.firstSec != null) a.first.push(t.firstSec)
         if (t.status === 'resolved' && t.resolveSec != null) a.resolve.push(t.resolveSec)
       }
-      const cv = closureValue(P, t.status)
+      const cv = threadClosure(P, t)
       if (cv !== null) a.closure.push(cv)
     }
   }
@@ -82,6 +82,10 @@ export async function dashboardRoutes(app: FastifyInstance): Promise<void> {
     if (!projectId) return { success: true, data: null }
 
     const onlyAssessed = q.participate === '1'
+    // 只有对公群的部门（渠道事业部）：没有在线咨询，只给群问题那块
+    if (!dept.webChat) {
+      return { success: true, data: { group: dept.groupChat ? await groupBlock(dept, projectId, begin, end, onlyAssessed) : null, summary: null, daily: [], byMember: [], grades: [] } }
+    }
     const from = `
       FROM ss_sessions s
       JOIN members m ON m.project_id = s.project_id AND m.sys_user_id = s.sys_user_id AND m.department_id = ?

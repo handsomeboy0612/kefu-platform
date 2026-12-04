@@ -1,16 +1,18 @@
 /**
  * 群问题接口（AI 分问题的结果）：列表、每人汇总、详情、AI 标出的客户反馈（投诉 / 抱怨 / 表扬）、重新分析。
- * 技术支持部第二项按这里的结果计分，完全以 AI 的判断为准（2026-12-02 起去掉了主管核对和修改）。
+ * 技术支持部第二项按这里的结果计分：处理人、状态等完全以 AI 的判断为准（2026-12-02 起去掉了主管核对和修改）；
+ * 评分明细里的四项分数（首次响应 / 平均响应 / 处理时效 / 是否解决）主管可以改分并写理由（2026-12-04），算进处理人的第二项。
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { audit, HttpError, resolveDepartment, type Department } from '../auth'
-import { query } from '../db'
+import { execute, now, query } from '../db'
+import { ISSUE_ITEM_NAME, ISSUE_ITEMS, issueScoreOverrides, type IssueItem } from '../issues/score-overrides'
 import { deptProjectId } from '../members'
 import { AnalyzeBusyError, analyzeProgress, startAnalyze } from '../issues/analyze'
 import { effective, firstAt, issueMetrics, metricsCtx, type EffIssue, type IssueMsg, type IssueMetrics, type MetricsCtx } from '../issues/sessions'
 import { feedbackItems, type FeedbackItem } from '../kpi/data'
 import { getRules, type TechRules } from '../kpi/rules'
-import { closureValue, difficultyWeight, issueBreakdown } from '../kpi/calc-tech'
+import { difficultyWeight, issueBreakdown, threadClosure } from '../kpi/calc-tech'
 
 interface IssueRow {
   id: number; room_id: string; room_name: string; day: string; anchor_msg_id: string; summary: string
@@ -147,6 +149,20 @@ function feedbackView(f: FeedbackItem, c: Ctx): Record<string, unknown> & { msgI
   }
 }
 
+/** 这个问题的改分记录（新的在前） */
+async function scoreLogs(deptId: number, r: IssueRow): Promise<Array<Record<string, unknown>>> {
+  const rows = await query<{ item: string; action: string; full_score: string; system_score: string | null; before_score: string | null; after_score: string | null; reason: string; created_by: string; created_at: number }>(
+    `SELECT item, action, full_score, system_score, before_score, after_score, reason, created_by, created_at FROM wg_issue_score_logs
+     WHERE department_id = ? AND room_id = ? AND anchor_msg_id = ? ORDER BY id DESC LIMIT 100`,
+    [deptId, r.room_id, r.anchor_msg_id]
+  )
+  const n = (v: string | null): number | null => (v == null ? null : Number(v))
+  return rows.map((x) => ({
+    item: x.item, itemName: ISSUE_ITEM_NAME[x.item as IssueItem] || x.item, action: x.action, full: Number(x.full_score),
+    system: n(x.system_score), before: n(x.before_score), after: n(x.after_score), reason: x.reason, by: x.created_by, at: Number(x.created_at)
+  }))
+}
+
 const avg = (xs: number[]): number | null => (xs.length ? Math.round(xs.reduce((a, b) => a + b, 0) / xs.length) : null)
 
 export async function issueRoutes(app: FastifyInstance): Promise<void> {
@@ -176,6 +192,8 @@ export async function issueRoutes(app: FastifyInstance): Promise<void> {
     // 每人汇总（和绩效第二项一个口径）：只算本部门参与考核的处理人（自己回复的，或者我方没人回复时被 @ 的）；
     // 交接完整的，交接人和处理人各记 0.5 个，交接人的闭环按交接情况算；其余（商务、客服等）只计数
     const P = dept.kpiTemplate === 'tech' ? ((await getRules(dept)).rules as TechRules).part2 : null
+    // 主管改过「是否解决」的分，闭环率按改的
+    const issueOv = new Map([...(await issueScoreOverrides(dept.id))].map(([k, v]) => [k, v.closure ? { closure: v.closure.pct } : undefined]))
     type Person = { name: string; sysUserId: number; issues: number; weighted: number; resolved: number; unresolved: number; handed: number; handedOut: number; unknown: number; closure: number[]; first: number[]; resolve: number[] }
     const blank = (name: string, sysUserId: number): Person => ({ name, sysUserId, issues: 0, weighted: 0, resolved: 0, unresolved: 0, handed: 0, handedOut: 0, unknown: 0, closure: [], first: [], resolve: [] })
     const people = new Map<number, Person>()
@@ -203,7 +221,7 @@ export async function issueRoutes(app: FastifyInstance): Promise<void> {
       else if (x.status === 'unresolved') p.unresolved++
       else if (x.status === 'handed' || x.status === 'handed_part' || x.status === 'ticketed') p.handed++
       else p.unknown++
-      const cv = P ? closureValue(P, String(x.status)) : null
+      const cv = P ? threadClosure(P, { firstSec: null, avgSec: null, status: String(x.status), ov: issueOv.get(Number(x.id)) }) : null
       if (cv !== null) p.closure.push(cv)
       if (x.firstReplySec != null) p.first.push(x.firstReplySec as number)
       if (x.resolveSec != null) p.resolve.push(x.resolveSec as number)
@@ -279,7 +297,9 @@ export async function issueRoutes(app: FastifyInstance): Promise<void> {
     const fbs = (await feedbackItems(dept.id)).filter((f) => f.issueId === r.id).map((f) => feedbackView(f, c))
     const fbBy = new Map(fbs.map((f) => [f.msgId, f]))
     // 评分明细：首响、均响、处理时效、是否解决逐项打分，晾着客户 / 交接遗漏 / 投诉抱怨表扬列出来
+    const ov = (await issueScoreOverrides(dept.id)).get(r.id)
     const bd = P ? issueBreakdown(P, {
+      ov,
       firstSec: mt.firstSec, firstFrom: mt.firstFrom, firstFromAt: mt.firstFromAt, avgSec: mt.avgSec, rounds: mt.rounds, status: e.status, resolveSec: mt.resolveSec,
       syncGapSec: mt.syncGapSec, upstream: e.upstream, ignoredWaits: mt.ignoredWaits, ignoredOff: e.ignoredOff,
       handedFromName: String(v.handedFromName || ''), handover: e.handover, atAssigned: e.atAssigned,
@@ -308,9 +328,68 @@ export async function issueRoutes(app: FastifyInstance): Promise<void> {
           feedbackKind: fbBy.get(m.msg_id)?.kind || ''
         })),
         feedback: fbs,
-        handlerOptions: options
+        handlerOptions: options,
+        scoreLogs: await scoreLogs(dept.id, r)
       }
     }
+  })
+
+  /**
+   * 主管改评分明细里的一项分（首次响应 / 平均响应 / 处理时效 / 是否解决），score = null 恢复系统分。
+   * 存成「得该项分值的百分之几」，算进处理人的第二项（重新生成绩效报表后生效）；每次改动留痕、写审计日志。
+   */
+  app.put('/api/issues/:id/score', async (req) => {
+    const dept = await groupDept(req)
+    if (dept.kpiTemplate !== 'tech') throw new HttpError(400, '本部门没有第二项评分，不能改分')
+    const id = Number((req.params as { id: string }).id)
+    const body = (req.body || {}) as { item?: string; score?: number | string | null; reason?: string }
+    const item = String(body.item || '') as IssueItem
+    if (!ISSUE_ITEMS.includes(item)) throw new HttpError(400, '参数不对')
+    const [r] = await query<IssueRow>(`${SELECT} WHERE i.department_id = ? AND i.id = ?`, [dept.id, id])
+    if (!r) throw new HttpError(404, '问题不存在')
+    const P = ((await getRules(dept)).rules as TechRules).part2
+    const full = P.weights[item]
+    if (!(full > 0)) throw new HttpError(400, `考核规则里「${ISSUE_ITEM_NAME[item]}」的分值是 0，不考核这一项`)
+    // 现在显示的分（改过的是改后分）和系统分，留痕用
+    const c = await loadCtx(dept)
+    const ids = json<string[]>(r.message_ids, [])
+    const msgs = ids.length ? await query<IssueMsg & { at_list: unknown }>(
+      'SELECT msg_id, sender_id, sender_name, is_staff, is_self, at_list, content, send_time FROM wg_messages WHERE msg_id IN (?) ORDER BY send_time, msg_id', [ids]
+    ) : []
+    const e = effective(r, noAiHandler(r) ? firstAt(msgs, inDept(c)) : '')
+    const mt = issueMetrics(msgs, e.handler, await metricsCtx(), e.status, Number(r.resolved_at))
+    const old = (await issueScoreOverrides(dept.id)).get(r.id)
+    const bd = issueBreakdown(P, {
+      ov: old, firstSec: mt.firstSec, firstFrom: mt.firstFrom, firstFromAt: mt.firstFromAt, avgSec: mt.avgSec, rounds: mt.rounds, status: e.status, resolveSec: mt.resolveSec,
+      syncGapSec: mt.syncGapSec, upstream: e.upstream, ignoredWaits: [], ignoredOff: true, handedFromName: '', handover: '', atAssigned: e.atAssigned, feedback: []
+    })
+    const it = bd.items.find((x) => x.key === item)!
+    const before = it.score
+    const system = it.adjusted ? it.adjusted.system : it.score
+    const clear = body.score === null || body.score === undefined || body.score === ''
+    const reason = String(body.reason || '').trim().slice(0, 500)
+    const t = now()
+    const by = req.user!.username
+    let after: number | null = null
+    if (clear) {
+      await execute('DELETE FROM wg_issue_score_overrides WHERE department_id = ? AND room_id = ? AND anchor_msg_id = ? AND item = ?', [dept.id, r.room_id, r.anchor_msg_id, item])
+    } else {
+      after = Math.round(Number(body.score) * 10) / 10
+      if (!Number.isFinite(after) || after < 0 || after > full) throw new HttpError(400, `${ISSUE_ITEM_NAME[item]}要在 0 ~ ${full} 之间`)
+      if (reason.length < 2) throw new HttpError(400, '改分要写理由')
+      await execute(
+        `INSERT INTO wg_issue_score_overrides (department_id, room_id, anchor_msg_id, item, pct, reason, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE pct = VALUES(pct), reason = VALUES(reason), updated_by = VALUES(updated_by), updated_at = VALUES(updated_at)`,
+        [dept.id, r.room_id, r.anchor_msg_id, item, Math.round((after / full) * 10000) / 100, reason, by, t]
+      )
+    }
+    await execute(
+      `INSERT INTO wg_issue_score_logs (department_id, room_id, anchor_msg_id, issue_id, item, action, full_score, system_score, before_score, after_score, reason, created_by, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [dept.id, r.room_id, r.anchor_msg_id, r.id, item, clear ? 'clear' : 'set', full, system, before, after, reason, by, t]
+    )
+    await audit(req, clear ? 'issue_score_clear' : 'issue_score', `issue:${r.id}:${item}`, { item: ISSUE_ITEM_NAME[item], before, after, system, full, reason }, dept.id)
+    return { success: true }
   })
 
   /** AI 标出的客户反馈（投诉 / 抱怨 / 表扬）：按问题开始日期筛，decision = pending / ok / no */

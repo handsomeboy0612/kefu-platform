@@ -25,8 +25,11 @@ export interface Department {
   id: number
   code: string
   name: string
-  kpiTemplate: 'cs' | 'tech'
+  /** none = 没有绩效考核（渠道事业部） */
+  kpiTemplate: 'cs' | 'tech' | 'none'
   groupChat: boolean
+  /** 有没有在线客服（SaleSmartly）。false = 只有对公群：没有会话记录、AI 质检、SaleSmartly 设置，成员是管理员勾选的企业微信员工 */
+  webChat: boolean
 }
 
 declare module 'fastify' {
@@ -113,15 +116,16 @@ export function requireAdmin(req: FastifyRequest): AuthUser {
 }
 
 export async function listDepartments(): Promise<Department[]> {
-  const rows = await query<{ id: number; code: string; name: string; kpi_template: string; group_chat: number }>(
-    'SELECT id, code, name, kpi_template, group_chat FROM departments ORDER BY sort, id'
+  const rows = await query<{ id: number; code: string; name: string; kpi_template: string; group_chat: number; web_chat: number }>(
+    'SELECT id, code, name, kpi_template, group_chat, web_chat FROM departments ORDER BY sort, id'
   )
   return rows.map((r) => ({
     id: r.id,
     code: r.code,
     name: r.name,
-    kpiTemplate: r.kpi_template === 'tech' ? 'tech' : 'cs',
-    groupChat: !!r.group_chat
+    kpiTemplate: r.kpi_template === 'tech' ? 'tech' : r.kpi_template === 'none' ? 'none' : 'cs',
+    groupChat: !!r.group_chat,
+    webChat: !!r.web_chat
   }))
 }
 

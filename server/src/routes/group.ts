@@ -2,16 +2,17 @@
  * 对公群接口（只有开了对公群的部门能用）：状态、群筛选和切段设置、群列表、员工挂靠、手动同步。
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
-import { audit, HttpError, resolveDepartment, type Department } from '../auth'
+import { audit, HttpError, listDepartments, resolveDepartment, type Department } from '../auth'
 import { execute, now, query } from '../db'
 import { getDeptSetting, isSectionConfigured } from '../settings'
 import { deptProjectId } from '../members'
 import { archiveGet, fetchGroupMembers, fetchGroups, type ArchiveHealth } from '../services/archive'
 import { describeFetchError } from '../services/salesmartly'
-import { getGroupConfig, parseKeywords, parseRules, saveGroupConfig, type GroupConfig } from '../group/config'
+import { getGroupConfig, parseKeywords, parseRules, roomCounted, saveGroupConfig, type GroupConfig } from '../group/config'
 import { DEFAULT_RESOLVED, DEFAULT_UNRESOLVED } from '../issues/prompt'
 import { GroupBusyError, groupProgress, startGroupSync } from '../group/sync'
 import { refreshIssueSessions } from '../issues/sessions'
+import { wecomOwners } from '../wecom-members'
 
 const AGENT_OFFLINE_SEC = 30 * 60
 
@@ -88,7 +89,7 @@ export async function groupRoutes(app: FastifyInstance): Promise<void> {
     return { success: true, data: c }
   })
 
-  /** 归档服务里的全部群（标出全是员工的内部群） */
+  /** 归档服务里的全部群（标出全是员工的内部群、别的部门也算进去的群） */
   app.get('/api/group/rooms', async (req) => {
     const dept = await groupDept(req)
     const cfg = await getDeptSetting(dept.code, 'archive')
@@ -99,6 +100,9 @@ export async function groupRoutes(app: FastifyInstance): Promise<void> {
       throw new HttpError(502, `拉群列表失败：${describeFetchError(err)}`)
     }
     const gc = await getGroupConfig(dept)
+    // 一个群只该归一个部门：按别的部门现在保存的群筛选，标出它们也算的群
+    const others: Array<{ name: string; gc: GroupConfig }> = []
+    for (const d of await listDepartments()) if (d.groupChat && d.id !== dept.id) others.push({ name: d.name, gc: await getGroupConfig(d) })
     const out = []
     for (const g of groups) {
       let internal = false
@@ -108,7 +112,8 @@ export async function groupRoutes(app: FastifyInstance): Promise<void> {
       } catch { /* 拉不到成员按非内部群 */ }
       // 群名含排除关键词（按现在保存的设置）
       const excluded = gc.roomFilterMode === 'keyword' && gc.excludeKeywords.some((k) => (g.room_name || '').toLowerCase().includes(k.toLowerCase()))
-      out.push({ roomId: g.room_id, roomName: g.room_name, memberCount: g.member_count, msgTotal: g.msg_total, lastMsgAt: g.last_msg_at, internal, excluded })
+      const alsoIn = internal ? [] : others.filter((o) => roomCounted(o.gc, g.room_id, g.room_name)).map((o) => o.name)
+      out.push({ roomId: g.room_id, roomName: g.room_name, memberCount: g.member_count, msgTotal: g.msg_total, lastMsgAt: g.last_msg_at, internal, excluded, alsoIn })
     }
     return { success: true, data: out }
   })
@@ -125,6 +130,8 @@ export async function groupRoutes(app: FastifyInstance): Promise<void> {
       [projectId, dept.id]
     )
     const byId = new Map(members.map((m) => [Number(m.sys_user_id), m]))
+    // 渠道事业部这类部门勾选的人：在这里锁住，显示属于谁
+    const owners = await wecomOwners()
     return {
       success: true,
       data: {
@@ -133,7 +140,8 @@ export async function groupRoutes(app: FastifyInstance): Promise<void> {
           return {
             userId: s.user_id, nickname: s.nickname, rawName: s.raw_name, sysUserId: Number(s.sys_user_id), manual: !!s.manual,
             lastSeenAt: Number(s.last_seen_at), memberName: m?.nickname || '',
-            counted: !!m && m.department_id === dept.id && !!m.participate && !!m.active
+            counted: !!m && m.department_id === dept.id && !!m.participate && !!m.active,
+            ownedBy: m ? '' : owners.get(Number(s.sys_user_id)) || ''
           }
         }),
         members: members.map((m) => ({ sysUserId: Number(m.sys_user_id), nickname: m.nickname, inDept: m.department_id === dept.id }))
@@ -144,10 +152,13 @@ export async function groupRoutes(app: FastifyInstance): Promise<void> {
   /** 手动指定挂靠；sysUserId = null 表示取消手动、恢复自动匹配；0 表示「不是我们的人」 */
   app.put('/api/group/staff/:userId', async (req) => {
     const dept = await groupDept(req)
+    if (!dept.webChat) throw new HttpError(400, `${dept.name}的成员在「设置 → 成员」里勾选，勾上就挂好了`)
     const userId = (req.params as { userId: string }).userId
     const b = (req.body || {}) as { sysUserId?: number | null }
-    const [row] = await query('SELECT user_id FROM wg_staff WHERE user_id = ?', [userId])
+    const [row] = await query<{ sys_user_id: number }>('SELECT user_id, sys_user_id FROM wg_staff WHERE user_id = ?', [userId])
     if (!row) throw new HttpError(404, '没有这个员工')
+    const owner = (await wecomOwners()).get(Number(row.sys_user_id))
+    if (owner) throw new HttpError(400, `这是「${owner}」，要改先请总管理员在那个部门的「设置 → 成员」里取消勾选`)
     if (b.sysUserId === null || b.sysUserId === undefined) {
       await execute('UPDATE wg_staff SET manual = 0, sys_user_id = 0, updated_by = ?, updated_at = ? WHERE user_id = ?', [req.user!.username, now(), userId])
     } else {

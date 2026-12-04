@@ -27,8 +27,125 @@ interface Member {
 interface ListResp { projectId: string; list: Member[]; lastPulledAt: number }
 interface PullResp { total: number; added: number; left: number; back: number }
 
-/** 成员：从 SaleSmartly 拉取，设班次、是否参与考核；总管理员还能分部门 */
+interface WecomCandidate {
+  userId: string; nickname: string; name: string; rooms: number; lastSeenAt: number
+  member: boolean; suggested: boolean; lockedBy: string; autoMapped: string
+}
+
+/** 没有在线客服的部门（渠道事业部）：总管理员从本部门群里的企业微信员工里勾选成员 */
+const WecomMembers: React.FC = () => {
+  const { user, dept } = useAuth()
+  const isAdmin = user?.role === 'admin'
+  const [list, setList] = useState<WecomCandidate[] | null>(null)
+  const [error, setError] = useState('')
+  const [keyword, setKeyword] = useState('')
+  const [savingId, setSavingId] = useState('')
+
+  const load = useCallback(async (): Promise<void> => {
+    if (!dept) return
+    setError('')
+    try {
+      setList(await api<WecomCandidate[]>('/api/members/wecom', { query: { dept: dept.code } }))
+    } catch (err) {
+      setError((err as Error).message)
+    }
+  }, [dept])
+  useEffect(() => { void load() }, [load])
+
+  const toggle = async (c: WecomCandidate, on: boolean): Promise<void> => {
+    if (!dept) return
+    setSavingId(c.userId)
+    try {
+      const r = await api<{ member: boolean; name: string }>(`/api/members/wecom/${encodeURIComponent(c.userId)}`, { method: 'PUT', body: { member: on }, query: { dept: dept.code } })
+      setList((prev) => prev && prev.map((x) => (x.userId === c.userId ? { ...x, member: r.member, name: r.name || x.name, autoMapped: r.member ? '' : x.autoMapped } : x)))
+      Toast.success(on ? `已把「${c.nickname}」加进${dept.name}` : `已把「${c.nickname}」移出${dept.name}`)
+    } catch (err) {
+      Toast.error((err as Error).message)
+    } finally {
+      setSavingId('')
+    }
+  }
+
+  const shown = useMemo(() => {
+    const k = keyword.trim().toLowerCase()
+    return (list || []).filter((c) => !k || `${c.nickname} ${c.name}`.toLowerCase().includes(k))
+  }, [list, keyword])
+
+  if (!dept) return null
+  if (error) {
+    return (
+      <div className="notice error">
+        {error}（群聊归档服务在「数据源与 AI」里设置）
+        <Button size="small" style={{ marginLeft: 12 }} onClick={() => void load()}>重试</Button>
+      </div>
+    )
+  }
+  if (!list) return <div style={{ padding: 48, textAlign: 'center' }}><Spin tip="正在从群聊归档服务取各群的员工…" /></div>
+
+  const members = list.filter((c) => c.member).length
+  const columns = [
+    {
+      title: `${dept.name}成员`, key: 'member', width: 130,
+      render: (_: unknown, c: WecomCandidate) => (
+        <Switch size="small" checked={c.member} loading={savingId === c.userId}
+          disabled={!isAdmin || (!c.member && !!c.lockedBy) || (!!savingId && savingId !== c.userId)}
+          onChange={(v) => void toggle(c, v)} />
+      )
+    },
+    {
+      title: '群里的员工', dataIndex: 'nickname',
+      render: (v: string, c: WecomCandidate) => (
+        <div>
+          <span style={{ fontWeight: 500 }}>{v}</span>
+          {!c.member && c.suggested && <span className="pill-tag" style={{ marginLeft: 8 }}>建议勾选</span>}
+          {c.member && c.name !== v && <div className="form-hint" style={{ margin: 0 }}>成员名字：{c.name}</div>}
+        </div>
+      )
+    },
+    { title: '在几个本部门群里', dataIndex: 'rooms', width: 140, render: (v: number) => v || <span className="form-hint">现在不在</span> },
+    { title: '最近在群里说话', dataIndex: 'lastSeenAt', width: 150, render: (v: number) => fmtTime(v, '—') },
+    {
+      title: '说明', key: 'note', width: 300,
+      render: (_: unknown, c: WecomCandidate) => c.lockedBy
+        ? <span className="form-hint" style={{ margin: 0 }}>已手动挂到「{c.lockedBy}」，要先在那个部门的员工挂靠里改掉</span>
+        : c.autoMapped ? <span className="form-hint" style={{ margin: 0 }}>现在被自动匹配到「{c.autoMapped}」，勾上后算{dept.name}的</span> : null
+    }
+  ]
+
+  return (
+    <div className="panel">
+      <div className="panel-head">
+        <div className="panel-title" style={{ margin: 0 }}>成员</div>
+        <Button onClick={() => { setList(null); void load() }}>刷新</Button>
+      </div>
+      <div className="panel-desc">
+        {dept.name}没有 SaleSmartly 账号，成员由总管理员从企业微信员工里勾选。下面是本部门群（「对公群 → 群筛选」里算进来的群）里的员工，
+        已勾选 {members} 人。勾上的人在群里处理的问题会挂到他名下；客服部、财务、商务等其他部门的人不用勾。
+        {!isAdmin && ' 只有总管理员能改。'}
+      </div>
+      <Input prefix={<IconSearch />} placeholder="搜群昵称" value={keyword} onChange={setKeyword} showClear style={{ width: 280, marginBottom: 16 }} />
+      {list.length === 0 ? (
+        <Empty title="本部门的群里还没有员工" description="先在「对公群 → 群筛选」里确认算进来的群，再点「刷新」。" style={{ padding: '32px 0' }} />
+      ) : (
+        <Table rowKey="userId" columns={columns} dataSource={shown} pagination={shown.length > 50 ? { pageSize: 50 } : false} size="middle"
+          onRow={(c?: WecomCandidate) => ({ className: c && !c.member && c.lockedBy ? 'row-inactive' : '' })} />
+      )}
+      <div className="footnote" style={{ marginTop: 16, lineHeight: 1.9 }}>
+        <div>群昵称带「{dept.name}」的标了「建议勾选」；群昵称不带部门名的人，按实际情况自己决定。</div>
+        <div>勾上 / 取消马上生效：群问题按企业微信账号记处理人，不用重新同步或重新分析。新进群的同事，点「刷新」就会出现在列表里。</div>
+      </div>
+    </div>
+  )
+}
+
+/** 成员：有在线客服的部门从 SaleSmartly 拉；只有对公群的部门（渠道事业部）勾选企业微信员工 */
 const MembersTab: React.FC = () => {
+  const { dept } = useAuth()
+  return dept?.webChat === false ? <WecomMembers /> : <SaleSmartlyMembers />
+}
+
+/** 成员：从 SaleSmartly 拉取，设班次、是否参与考核；总管理员还能分部门 */
+const SaleSmartlyMembers: React.FC = () => {
   const { user, dept, departments } = useAuth()
   const isAdmin = user?.role === 'admin'
   const [data, setData] = useState<ListResp | null>(null)
@@ -124,7 +241,7 @@ const MembersTab: React.FC = () => {
           value={m.departmentCode ?? ''}
           disabled={savingId === m.id}
           style={{ width: 128 }}
-          optionList={[...departments.map((d) => ({ value: d.code, label: d.name })), { value: '', label: '未分配' }]}
+          optionList={[...departments.filter((d) => d.webChat !== false).map((d) => ({ value: d.code, label: d.name })), { value: '', label: '未分配' }]}
           onChange={(v) => update(m, { departmentCode: v || null })}
         />
       )

@@ -532,7 +532,7 @@ export async function startAnalyze(dept: Department, from: string, to: string, b
   if (from > to) throw new Error('日期不对（不能分析还没到的天）')
   const gc = await getGroupConfig(dept)
   const quietSec = gc.gapMin * 60
-  const prompt = buildIssuePrompt(gc.resolvedRules, gc.unresolvedRules)
+  const prompt = buildIssuePrompt(gc.resolvedRules, gc.unresolvedRules, dept.code)
   // 选中的群：同步时存过消息的群（room_name 取群会话里的名字，没有就用 ID）
   const allRooms = await query<{ room_id: string }>(
     'SELECT DISTINCT room_id FROM wg_messages WHERE send_time >= ? AND send_time < ?', [dayStart(from) - CARRY_DAYS * 86400, dayStart(to) + 86400]
@@ -586,7 +586,10 @@ export async function startAnalyze(dept: Department, from: string, to: string, b
   return p
 }
 
-/** 自动：分析最近 3 天（含今天，聊完的群才分析）；第一次从有群消息的第一天开始。对公群每次同步成功后调用 */
+/**
+ * 自动：分析最近 3 天（含今天，聊完的群才分析）；第一次从本月 1 号开始（有群消息的第一天更晚就从那天；和第一次同步对公群一样，
+ * 新加的部门不会一上来把以前几个月都分析一遍，要更早的在「群问题」里手动重新分析）。对公群每次同步成功后调用
+ */
 export async function autoAnalyze(): Promise<void> {
   for (const dept of await listDepartments()) {
     if (!dept.groupChat || running.has(dept.code)) continue
@@ -595,7 +598,9 @@ export async function autoAnalyze(): Promise<void> {
     const [first] = await query<{ t: number | null }>('SELECT MIN(send_time) t FROM wg_messages')
     if (!first?.t) continue
     const today = dayOf(now())
-    const from = Number(any?.n) > 0 ? addDays(today, -2) : dayOf(Number(first.t))
+    const firstDay = dayOf(Number(first.t))
+    const monthFirst = `${today.slice(0, 8)}01`
+    const from = Number(any?.n) > 0 ? addDays(today, -2) : firstDay > monthFirst ? firstDay : monthFirst
     try {
       await startAnalyze(dept, from, today, 'auto')
     } catch (err) {

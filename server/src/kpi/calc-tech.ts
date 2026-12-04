@@ -13,6 +13,7 @@ import type { ManualEntry, RateCurve, ResponseTier, TechRules, VolumeCurve } fro
 import type { KpiInputs } from './inputs'
 import type { SsReportRow } from '../services/salesmartly'
 import type { TicketStats } from './tickets'
+import type { IssueItem, IssueOverrides } from '../issues/score-overrides'
 
 const r1 = (n: number): number => Math.round(n * 10) / 10
 
@@ -170,6 +171,8 @@ export interface GroupThread {
   ignored2h?: number
   /** 交接遗漏（AI 判出没交接，扣在交接人） */
   handoverMiss?: number
+  /** 主管在群问题评分明细里改的分：各项得该项分值的百分之几（只挂在处理人那一份上） */
+  ov?: Partial<Record<IssueItem, number>>
 }
 /** AI 从群里标出、判断能归到本人的客户反馈，加在人工录入的投诉 / 抱怨 / 表扬上 */
 export type GroupFeedback = Record<string, { complaint: number; mild: number; praise: number }>
@@ -277,18 +280,37 @@ export function closurePct(rate: number, points: Array<{ rate: number; percent: 
 export const difficultyWeight = (P: TechRules['part2'], d: number | undefined): number => (d === 3 ? P.difficulty.hard : d === 2 ? P.difficulty.normal : 1)
 
 /**
+ * 一个群问题四项各得该项分值的百分之几（null = 不算）：首次响应、平均响应、处理时效、是否解决；主管改过的按改的。
+ * 人的第二项、单题分、评分明细都从这里取，口径一致。
+ */
+export function threadPcts(P: TechRules['part2'], t: GroupThread): Record<IssueItem, number | null> {
+  const f = firstRespEval(P, t.firstSec, t.firstFrom)
+  const cv = closureValue(P, t.status)
+  const sys: Record<IssueItem, number | null> = {
+    firstResp: f ? tierPct(f.sec, f.tiers) : null,
+    avgResp: t.avgSec == null ? null : tierPct(t.avgSec, P.avgRespTiers),
+    timeliness: timelinessPct(P, t),
+    closure: cv === null ? null : cv * 100
+  }
+  if (!t.ov) return sys
+  for (const k of Object.keys(sys) as IssueItem[]) if (t.ov[k] != null) sys[k] = t.ov[k]!
+  return sys
+}
+
+/** 一个问题的闭环计分（0 ~ 1）：主管改过「是否解决」的按改的 */
+export const threadClosure = (P: TechRules['part2'], t: GroupThread): number | null => {
+  const c = threadPcts(P, t).closure
+  return c === null ? null : c / 100
+}
+
+/**
  * 单个群问题的得分（会话记录里显示）：第二项里能按单个问题算的几项——首次响应、平均响应、处理时效、是否解决——
  * 按各自分值加权平均，0 ~ 100。判断不了的问题不算「是否解决」；没解决的不算处理时效。
  * 人的第二项还要看解决问题数、闭环率（按全部问题算）、满意度和扣分，不等于单题分的平均。
  */
 export function issueScore(P: TechRules['part2'], t: GroupThread): { score: number | null; parts: Record<string, number | null> } {
   const w = P.weights
-  const parts: Record<string, number | null> = {
-    firstResp: ((f) => (f ? tierPct(f.sec, f.tiers) : null))(firstRespEval(P, t.firstSec, t.firstFrom)),
-    avgResp: t.avgSec == null ? null : tierPct(t.avgSec, P.avgRespTiers),
-    timeliness: timelinessPct(P, t),
-    closure: ((v) => (v === null ? null : v * 100))(closureValue(P, t.status))
-  }
+  const parts: Record<string, number | null> = threadPcts(P, t)
   let num = 0
   let den = 0
   for (const [k, v] of Object.entries(parts)) {
@@ -425,14 +447,16 @@ function calcPart2(R: TechRules, m: ManualEntry, isNight: boolean, cap: number |
   const vol = volumePct(weightedCnt, teamAvg, isNight ? P.solved.night : P.solved.dayEvening)
   const solved: KpiItem = { full: w.solved, score: (vol.pct / 100) * w.solved }
 
-  // 首次响应：每个问题按那天是工作日还是节假日套对应的阶梯（节假日扣掉吃饭时间）
-  const firstEvals = own.map((t) => firstRespEval(P, t.firstSec, t.firstFrom)).filter((f): f is NonNullable<typeof f> => !!f)
-  const firsts = firstEvals.map((f) => f.sec)
+  // 首次响应：每个问题按那天是工作日还是节假日套对应的阶梯（节假日扣掉吃饭时间）；四项都是主管改过的按改的
+  const pcts = own.map((t) => threadPcts(P, t))
+  const firsts = own.map((t) => firstRespEval(P, t.firstSec, t.firstFrom)).filter((f): f is NonNullable<typeof f> => !!f).map((f) => f.sec)
   const avgs = own.map((t) => t.avgSec).filter((s): s is number => s !== null)
-  const meanPct = (secs: number[], tiers: ResponseTier[]): number | null =>
-    secs.length ? secs.reduce((s, sec) => s + tierPct(sec, tiers), 0) / secs.length : null
-  const fp = firstEvals.length ? firstEvals.reduce((s, f) => s + tierPct(f.sec, f.tiers), 0) / firstEvals.length : null
-  const ap = meanPct(avgs, P.avgRespTiers)
+  const meanOf = (xs: Array<number | null>): number | null => {
+    const v = xs.filter((x): x is number => x !== null)
+    return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null
+  }
+  const fp = meanOf(pcts.map((x) => x.firstResp))
+  const ap = meanOf(pcts.map((x) => x.avgResp))
   const firstResp: KpiItem = { full: w.firstResp, score: fp === null ? null : (fp / 100) * w.firstResp }
   const avgResp: KpiItem = { full: w.avgResp, score: ap === null ? null : (ap / 100) * w.avgResp }
   const cnt = (s: string): number => own.filter((t) => t.status === s).length
@@ -441,9 +465,9 @@ function calcPart2(R: TechRules, m: ManualEntry, isNight: boolean, cap: number |
   const handedCnt = cnt('handed') + cnt('handed_part')
   const ticketedCnt = cnt('ticketed')
   const unknownCnt = threadCnt - resolvedCnt - unresolvedCnt - handedCnt - ticketedCnt
-  const tps = own.map((t) => timelinessPct(P, t)).filter((x): x is number => x !== null)
+  const tps = pcts.map((x) => x.timeliness).filter((x): x is number => x !== null)
   const timeliness: KpiItem = { full: w.timeliness, score: tps.length ? (tps.reduce((a, b) => a + b, 0) / tps.length / 100) * w.timeliness : null }
-  const cvs = wg.threads.map((t) => closureValue(P, t.status)).filter((x): x is number => x !== null)
+  const cvs = wg.threads.map((t) => threadClosure(P, t)).filter((x): x is number => x !== null)
   const closureRate = cvs.length ? (cvs.reduce((a, b) => a + b, 0) / cvs.length) * 100 : null
   const closure: KpiItem = { full: w.closure, score: closureRate === null ? null : (closurePct(closureRate, P.closureRule.points) / 100) * w.closure }
   const resolveSecs = own.filter((t) => t.status === 'resolved').map((t) => t.resolveSec).filter((s): s is number => s != null)
@@ -678,7 +702,11 @@ function tierText(sec: number, tiers: ResponseTier[]): string {
   return hit ? `≤ ${dur(hit.maxSec)} 得 ${hit.percent}%` : `超过 ${dur(sorted[sorted.length - 1]?.maxSec || 0)} 得 0`
 }
 
-export interface BreakdownItem { key: string; name: string; full: number; score: number | null; value: string; rule: string }
+export interface BreakdownItem {
+  key: string; name: string; full: number; score: number | null; value: string; rule: string
+  /** 主管改过的：system = 系统算的分（null = 系统不算），理由、谁、什么时候 */
+  adjusted?: { system: number | null; reason: string; by: string; at: number }
+}
 export interface BreakdownDeduction { name: string; points: number; detail: string }
 
 export interface BreakdownInput {
@@ -691,6 +719,8 @@ export interface BreakdownInput {
   feedback: Array<{ kind: string; quote: string; counted: boolean }>
   /** 我方没人回复、按被 @ 的人算的 */
   atAssigned: boolean
+  /** 主管在评分明细里改的分 */
+  ov?: IssueOverrides
 }
 
 /**
@@ -754,7 +784,16 @@ export function issueBreakdown(P: TechRules['part2'], x: BreakdownInput): { item
     else if (f.kind === 'mild') deductions.push({ name: '轻度抱怨（满意度）', points: -S.mild, detail: `「${f.quote.slice(0, 60)}」` })
     else if (f.kind === 'praise') deductions.push({ name: '点名表扬', points: S.praise, detail: `「${f.quote.slice(0, 60)}」` })
   }
+  // 主管改过的项：显示改后的分，系统分留着
+  for (const it of items) {
+    const o = x.ov?.[it.key as IssueItem]
+    if (!o) continue
+    it.adjusted = { system: it.score, reason: o.reason, by: o.by, at: o.at }
+    it.score = r1((o.pct / 100) * it.full)
+  }
+  const ovPct: Partial<Record<IssueItem, number>> = {}
+  for (const [k, o] of Object.entries(x.ov || {})) if (o) ovPct[k as IssueItem] = o.pct
   // 单题分用不取整的分算（和会话记录列表里的一致）
-  const s = issueScore(P, { firstSec: x.firstSec, firstFrom: x.firstFromAt, avgSec: x.avgSec, status: x.status, resolveSec: x.resolveSec, syncGapSec: x.syncGapSec, upstream: x.upstream })
+  const s = issueScore(P, { firstSec: x.firstSec, firstFrom: x.firstFromAt, avgSec: x.avgSec, status: x.status, resolveSec: x.resolveSec, syncGapSec: x.syncGapSec, upstream: x.upstream, ov: ovPct })
   return { items, deductions, score: s.score }
 }

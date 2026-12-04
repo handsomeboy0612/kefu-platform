@@ -99,6 +99,12 @@ async function ownSession(deptId: number, projectId: string, sessionId: string):
 }
 
 export async function kpiRoutes(app: FastifyInstance): Promise<void> {
+  // 没有绩效考核的部门（渠道事业部，规则还没出）：绩效相关接口一律不给用（只作用于本文件的接口）
+  app.addHook('preHandler', async (req) => {
+    const dept = await resolveDepartment(req, (req.query as { dept?: string }).dept)
+    if (dept.kpiTemplate === 'none') throw new HttpError(400, `${dept.name}还没有绩效考核`)
+  })
+
   // ─── 规则 ───────────────────────────────────────────
   app.get('/api/kpi/rules', async (req) => {
     const dept = await resolveDepartment(req, (req.query as { dept?: string }).dept)

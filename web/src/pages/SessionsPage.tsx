@@ -394,7 +394,7 @@ const SessionsPage: React.FC<{ embedded?: boolean; fixedSource?: 'ss' | 'wg' }> 
       </div>
 
       <SessionDrawer deptCode={dept.code} session={detail} onClose={() => setDetail(null)} onScoreChange={applyScore} />
-      {dept.groupChat && <IssueDrawer deptCode={dept.code} id={issueId} onClose={() => setIssueId(null)} />}
+      {dept.groupChat && <IssueDrawer deptCode={dept.code} id={issueId} onClose={() => setIssueId(null)} onChanged={() => void load()} />}
       <SyncModal deptCode={dept.code} visible={syncOpen} status={status} onClose={() => setSyncOpen(false)} onStarted={reloadStatus} />
       <BatchScoreModal
         deptCode={dept.code}

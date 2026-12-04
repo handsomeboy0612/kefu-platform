@@ -201,6 +201,7 @@ async function nightlyOnce(): Promise<void> {
   const end = Math.floor(new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime() / 1000)
   const begin = end - 86400
   for (const dept of await listDepartments()) {
+    if (!dept.webChat) continue
     try {
       const q = await getQuality(dept)
       if (!q.value.autoNightly) continue

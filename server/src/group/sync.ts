@@ -158,7 +158,8 @@ async function doSync(dept: Department, projectId: string, begin: number, end: n
     const nick = groupNicks.get(userId) || rawName
     const old = savedBy.get(userId)
     let sysUserId = old ? Number(old.sys_user_id) : 0
-    if (!old?.manual && !sysUserId && members.length) {
+    // 没有在线客服的部门（渠道事业部）不按名字自动匹配：成员就是总管理员勾的那些人（勾的时候已经手动挂好）
+    if (dept.webChat && !old?.manual && !sysUserId && members.length) {
       const r = matchMember([groupNicks.get(userId) || '', rawName], members)
       sysUserId = r.sysUserId
     }
@@ -183,6 +184,11 @@ async function doSync(dept: Department, projectId: string, begin: number, end: n
         const m = byId.get(id)
         if (m && (m.department_id === dept.id || TECH_NICK_RE.test(nick))) notAssessed.push(`${m.nickname}（${replies.get(userId) || 0} 条）`)
       }
+      continue
+    }
+    if (!dept.webChat) {
+      // 群昵称带部门名（「渠道事业部-…」）却还没勾的
+      if (nick.includes(dept.name)) warnings.push(`「${nick}」在群里回复了，但还不是${dept.name}的成员，他处理的群问题不会挂到本部门，请总管理员在「设置 → 成员」里勾选`)
       continue
     }
     if (TECH_NICK_RE.test(nick)) {

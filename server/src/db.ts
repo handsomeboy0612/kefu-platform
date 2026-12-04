@@ -52,12 +52,12 @@ export async function transaction<T>(fn: (conn: PoolConnection) => Promise<T>, o
 
 /** 幂等建表：启动时执行，重复执行无副作用。后续功能搬迁时在这里追加表 */
 const SCHEMA: string[] = [
-  // 部门：客服部 / 技术支持部，各自的考核规则模板与功能开关
+  // 部门：客服部 / 技术支持部 / 渠道事业部，各自的考核规则模板与功能开关
   `CREATE TABLE IF NOT EXISTS departments (
     id            INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     code          VARCHAR(32)  NOT NULL,
     name          VARCHAR(64)  NOT NULL,
-    kpi_template  VARCHAR(16)  NOT NULL,          -- cs = 客服部五项规则；tech = 技术支持部两项 + 主管评分
+    kpi_template  VARCHAR(16)  NOT NULL,          -- cs = 客服部五项规则；tech = 技术支持部两项 + 主管评分；none = 没有绩效考核
     group_chat    TINYINT      NOT NULL DEFAULT 0, -- 是否启用对公群数据源
     sort          INT          NOT NULL DEFAULT 0,
     created_at    BIGINT       NOT NULL,
@@ -114,6 +114,7 @@ const SCHEMA: string[] = [
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
   // 客服成员：从 SaleSmartly 项目拉下来，按 (项目, sys_user_id) 唯一。
+  // 没有在线客服的部门（渠道事业部）：管理员勾选企业微信员工，project_id = 'wecom:部门代码'，sys_user_id 是平台生成的负数（不会和 SaleSmartly 撞）
   // 一个人只属于一个部门；班次 NULL = 按 SaleSmartly 分组名自动判断；active=0 = 已不在项目里（离职 / 移出）
   `CREATE TABLE IF NOT EXISTS members (
     id             INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
@@ -393,6 +394,39 @@ const SCHEMA: string[] = [
     created_by     VARCHAR(64)  NOT NULL DEFAULT '',
     created_at     BIGINT       NOT NULL,
     KEY idx_range (department_id, range_begin, range_end, sys_user_id)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+  // 群问题评分明细里主管改的分（首次响应 / 平均响应 / 处理时效 / 是否解决）：按问题的第一条消息对应（重新分析后也能找回），
+  // pct = 得该项分值的百分之几（分值在考核规则里改了也不乱）。算进处理人的第二项
+  `CREATE TABLE IF NOT EXISTS wg_issue_score_overrides (
+    department_id  INT UNSIGNED NOT NULL,
+    room_id        VARCHAR(128) NOT NULL,
+    anchor_msg_id  VARCHAR(128) NOT NULL,
+    item           VARCHAR(16)  NOT NULL,
+    pct            DECIMAL(6,2) NOT NULL,
+    reason         VARCHAR(500) NOT NULL,
+    updated_by     VARCHAR(64)  NOT NULL DEFAULT '',
+    updated_at     BIGINT       NOT NULL,
+    PRIMARY KEY (department_id, room_id, anchor_msg_id, item)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+  // 群问题改分留痕（分数按当时的分值记分数，不是百分比）
+  `CREATE TABLE IF NOT EXISTS wg_issue_score_logs (
+    id             BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    department_id  INT UNSIGNED NOT NULL,
+    room_id        VARCHAR(128) NOT NULL,
+    anchor_msg_id  VARCHAR(128) NOT NULL,
+    issue_id       BIGINT       NOT NULL,
+    item           VARCHAR(16)  NOT NULL,
+    action         VARCHAR(8)   NOT NULL,           -- set / clear
+    full_score     DECIMAL(6,1) NOT NULL,
+    system_score   DECIMAL(6,1) NULL,
+    before_score   DECIMAL(6,1) NULL,
+    after_score    DECIMAL(6,1) NULL,
+    reason         VARCHAR(500) NOT NULL DEFAULT '',
+    created_by     VARCHAR(64)  NOT NULL DEFAULT '',
+    created_at     BIGINT       NOT NULL,
+    KEY idx_issue (department_id, room_id, anchor_msg_id)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
 ]
 
@@ -406,6 +440,8 @@ async function addColumn(table: string, column: string, ddl: string): Promise<vo
 
 export async function ensureSchema(): Promise<void> {
   for (const sql of SCHEMA) await execute(sql)
+  // 部门有没有在线客服（SaleSmartly）：0 = 只有对公群（渠道事业部），成员由管理员勾选企业微信员工，不从 SaleSmartly 拉
+  await addColumn('departments', 'web_chat', 'web_chat TINYINT NOT NULL DEFAULT 1 AFTER group_chat')
   // 会话来源：ss = SaleSmartly；wg = 对公群里 AI 整理出的群问题（渠道号 -2）
   await addColumn('ss_sessions', 'source', "source VARCHAR(8) NOT NULL DEFAULT 'ss' AFTER session_id")
   await addColumn('ss_sessions', 'room_id', "room_id VARCHAR(128) NOT NULL DEFAULT '' AFTER source")

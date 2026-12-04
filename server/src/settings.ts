@@ -84,9 +84,9 @@ async function readRaw(key: string): Promise<{ value: unknown; meta: SettingMeta
 
 const keyOf = (deptCode: string, section: DeptSection): string => `dept:${deptCode}:${section}`
 
-/** 这个部门有哪些设置项：群聊归档只有开了对公群的部门才有；运维平台只有按技术支持部标准考核（有第三项）的部门有 */
+/** 这个部门有哪些设置项：SaleSmartly 只有有在线客服的部门有；群聊归档只有开了对公群的部门有；运维平台只有按技术支持部标准考核（有第三项）的部门有 */
 export function sectionsFor(dept: Department): DeptSection[] {
-  const out: DeptSection[] = ['salesmartly', 'ai']
+  const out: DeptSection[] = dept.webChat ? ['salesmartly', 'ai'] : ['ai']
   if (dept.groupChat) out.push('archive')
   if (dept.kpiTemplate === 'tech') out.push('ops')
   return out

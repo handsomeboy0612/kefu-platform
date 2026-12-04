@@ -20,8 +20,8 @@ interface Status {
   lastMessageAt: number
   runs: Run[]
 }
-interface Staff { userId: string; nickname: string; rawName: string; sysUserId: number; manual: boolean; lastSeenAt: number; memberName: string; counted: boolean }
-interface Room { roomId: string; roomName: string; memberCount: number; msgTotal: number; lastMsgAt: number; internal: boolean; excluded?: boolean }
+interface Staff { userId: string; nickname: string; rawName: string; sysUserId: number; manual: boolean; lastSeenAt: number; memberName: string; counted: boolean; ownedBy?: string }
+interface Room { roomId: string; roomName: string; memberCount: number; msgTotal: number; lastMsgAt: number; internal: boolean; excluded?: boolean; alsoIn?: string[] }
 
 const TECH_RE = /技术支持|技术组|研发|开发/
 
@@ -62,11 +62,13 @@ const StaffTab: React.FC<{ deptCode: string }> = ({ deptCode }) => {
     { title: '群里的员工', dataIndex: 'nickname', render: (v: string, s: Staff) => <div><b style={{ fontWeight: 500 }}>{v || s.rawName}</b>{s.rawName && s.rawName !== v && <div className="kpi-cell-sub">个人昵称：{s.rawName}</div>}</div> },
     {
       title: '对应的成员', key: 'map', width: 260,
-      render: (_: unknown, s: Staff) => (
-        <Select size="small" filter style={{ width: 230 }} value={s.manual ? s.sysUserId : -1} optionList={options}
-          onChange={(v) => void save(s, Number(v) === -1 ? null : Number(v))}
-          renderSelectedItem={() => (s.manual ? (s.sysUserId ? `${s.memberName}（手动）` : '不是我们的人（手动）') : s.sysUserId ? `${s.memberName}（自动）` : '没挂上')} />
-      )
+      render: (_: unknown, s: Staff) => s.ownedBy
+        ? <span className="form-hint" style={{ margin: 0 }}>{s.ownedBy}（在那个部门的「成员」里勾的）</span>
+        : (
+          <Select size="small" filter style={{ width: 230 }} value={s.manual ? s.sysUserId : -1} optionList={options}
+            onChange={(v) => void save(s, Number(v) === -1 ? null : Number(v))}
+            renderSelectedItem={() => (s.manual ? (s.sysUserId ? `${s.memberName}（手动）` : '不是我们的人（手动）') : s.sysUserId ? `${s.memberName}（自动）` : '没挂上')} />
+        )
     },
     {
       title: '计不计入', key: 'counted', width: 150,
@@ -110,6 +112,7 @@ const ConfigTab: React.FC<{ deptCode: string; config: GroupConfig; onSaved: () =
       return !r.internal && (!kw || n.includes(kw)) && !ex.some((k) => n.includes(k))
     }).map((r) => r.roomId))
   }, [rooms, c])
+  const overlap = (rooms || []).filter((r) => included.has(r.roomId) && r.alsoIn?.length).length
 
   const save = async (): Promise<void> => {
     setSaving(true)
@@ -138,8 +141,8 @@ const ConfigTab: React.FC<{ deptCode: string; config: GroupConfig; onSaved: () =
           <>
             <Input value={c.roomKeyword} onChange={(v) => setC({ ...c, roomKeyword: v })} placeholder="群名关键词，可以不填" style={{ width: 300, marginTop: 12 }} />
             <div className="rule-row" style={{ marginTop: 12 }}>
-              <span>排除群名含这些字的群<em>多个用逗号隔开。渠道合作群「云雾API渠道」以后给渠道部单独做，这里不算；消息照样由归档服务采集</em></span>
-              <Input value={exText} onChange={setExText} placeholder="如：云雾API渠道" style={{ width: 300 }} />
+              <span>排除群名含这些字的群<em>多个用逗号隔开。群名带「渠道」的渠道合作群归渠道事业部，其他部门默认不算；消息照样由归档服务采集</em></span>
+              <Input value={exText} onChange={setExText} placeholder="如：渠道" style={{ width: 300 }} />
             </div>
           </>
         )}
@@ -152,7 +155,10 @@ const ConfigTab: React.FC<{ deptCode: string; config: GroupConfig; onSaved: () =
       <div className="panel">
         <div className="panel-head">
           <div className="panel-title" style={{ margin: 0 }}>群列表</div>
-          <span className="form-hint" style={{ margin: 0 }}>共 {rooms?.length ?? '…'} 个群，现在算进来的 {included.size} 个</span>
+          <span className="form-hint" style={{ margin: 0 }}>
+            共 {rooms?.length ?? '…'} 个群，现在算进来的 {included.size} 个
+            {overlap ? <span style={{ color: '#8E3420' }}>，其中 {overlap} 个别的部门也算（一个群只该归一个部门，请调整关键词）</span> : null}
+          </span>
         </div>
         <Input prefix={<IconSearch />} placeholder="搜群名" value={kw} onChange={setKw} showClear style={{ width: 260, margin: '8px 0 12px' }} />
         {!rooms ? <Spin /> : (
@@ -164,7 +170,7 @@ const ConfigTab: React.FC<{ deptCode: string; config: GroupConfig; onSaved: () =
                   ? <input type="checkbox" checked={c.selectedRooms.includes(r.roomId)} onChange={(e) => toggle(r.roomId, e.target.checked)} />
                   : included.has(r.roomId) ? <span className="pill-tag success">算</span> : <span className="pill-tag muted">不算</span>
               },
-              { title: '群名', dataIndex: 'roomName', render: (v: string, r: Room) => <span>{v || r.roomId}{r.internal && <span className="form-hint" style={{ margin: '0 0 0 8px' }}>内部群</span>}{!r.internal && r.excluded && <span className="form-hint" style={{ margin: '0 0 0 8px' }}>已排除</span>}</span> },
+              { title: '群名', dataIndex: 'roomName', render: (v: string, r: Room) => <span>{v || r.roomId}{r.internal && <span className="form-hint" style={{ margin: '0 0 0 8px' }}>内部群</span>}{!r.internal && r.excluded && <span className="form-hint" style={{ margin: '0 0 0 8px' }}>已排除</span>}{included.has(r.roomId) && !!r.alsoIn?.length && <span className="pill-tag danger" style={{ marginLeft: 8 }}>{r.alsoIn.join('、')}也算</span>}</span> },
               { title: '人数', dataIndex: 'memberCount', width: 80 },
               { title: '消息数', dataIndex: 'msgTotal', width: 90 },
               { title: '最近消息', dataIndex: 'lastMsgAt', width: 150, render: (v: number) => fmtTime(v, '—') }
@@ -295,7 +301,9 @@ const RunsTab: React.FC<{ runs: Run[] }> = ({ runs }) => {
 const GroupSettingsTab: React.FC = () => {
   const { dept } = useAuth()
   const [status, setStatus] = useState<Status | null>(null)
-  const [tab, setTab] = useState('staff')
+  // 只有对公群的部门（渠道事业部）没有「员工挂靠」：成员在「设置 → 成员」里勾选，勾上就挂好了
+  const hasStaffTab = dept?.webChat !== false
+  const [tab, setTab] = useState(hasStaffTab ? 'staff' : 'config')
   const [syncOpen, setSyncOpen] = useState(false)
   const [range, setRange] = useState<[Date, Date] | null>(null)
   const [starting, setStarting] = useState(false)
@@ -347,9 +355,10 @@ const GroupSettingsTab: React.FC = () => {
           <Button onClick={() => setSyncOpen(true)} disabled={!!status?.progress}>立即同步</Button>
         </div>
         <div className="panel-desc" style={{ marginBottom: 0 }}>
-          群消息来自企业微信机器人，每 10 分钟自动同步；群聊停下 30 分钟后由 AI 整理成「群问题」，挂到处理人名下（「会话记录」里按来源「对公群」查看）。
-          技术支持部第二项（对公群）按群问题计分。
-          {status && <> 计入考核的群问题 {status.sessionTotal} 个；最近同步 {lastOk ? fmtTime(lastOk.finishedAt) : '—'}；</>}
+          群消息来自企业微信机器人，每 10 分钟自动同步；群聊停下 30 分钟后由 AI 整理成「群问题」，挂到处理人名下
+          {dept.webChat === false ? `（在「群问题」里看；处理人是在「设置 → 成员」里勾选的${dept.name}成员）。` : '（「会话记录」里按来源「对公群」查看）。'}
+          {dept.kpiTemplate === 'tech' && '技术支持部第二项（对公群）按群问题计分。'}
+          {status && <> {dept.kpiTemplate === 'none' ? '本部门成员处理' : '计入考核'}的群问题 {status.sessionTotal} 个；最近同步 {lastOk ? fmtTime(lastOk.finishedAt) : '—'}；</>}
           {a?.configured === false ? '还没配群聊归档服务。' : a?.ok === false ? `归档服务连不上：${a.error}` : (a?.agents || []).map((g) => `采集端 ${g.name}${g.online ? '在线' : '离线'}`).join('、')}
           {status?.progress && <span className="pill-tag" style={{ marginLeft: 8 }}>正在同步 · {PHASE[status.progress.phase] || ''}{status.progress.total ? ` ${status.progress.done}/${status.progress.total}` : ''}</span>}
         </div>
@@ -359,7 +368,7 @@ const GroupSettingsTab: React.FC = () => {
       ) : null}
 
       <Tabs type="button" activeKey={tab} onChange={setTab} keepDOM={false}>
-        <TabPane tab="员工挂靠" itemKey="staff"><div style={{ paddingTop: 16 }}><StaffTab deptCode={dept.code} /></div></TabPane>
+        {hasStaffTab && <TabPane tab="员工挂靠" itemKey="staff"><div style={{ paddingTop: 16 }}><StaffTab deptCode={dept.code} /></div></TabPane>}
         <TabPane tab="群筛选" itemKey="config">
           <div style={{ paddingTop: 16 }}>{status ? <ConfigTab deptCode={dept.code} config={status.config} onSaved={load} /> : <Spin />}</div>
         </TabPane>

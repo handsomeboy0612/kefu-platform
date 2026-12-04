@@ -19,8 +19,11 @@ export interface Department {
   id: number
   code: string
   name: string
-  kpiTemplate: 'cs' | 'tech'
+  /** none = 没有绩效考核（渠道事业部） */
+  kpiTemplate: 'cs' | 'tech' | 'none'
   groupChat: boolean
+  /** 有没有在线客服（SaleSmartly）；false = 只有对公群（渠道事业部） */
+  webChat: boolean
 }
 
 interface AuthState {

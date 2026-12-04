@@ -21,13 +21,25 @@ export const DEFAULT_UNRESOLVED = [
   '员工只说了「有结果告诉你」「我问一下」「我确认一下」，当时没给任何说明、办法或结论，之后也没回复结果'
 ]
 
-/** 拼出完整提示词：没配置的用默认标准 */
-export function buildIssuePrompt(resolved?: string[], unresolved?: string[]): string {
-  const lines = (xs: string[] | undefined, d: string[]): string => (xs && xs.length ? xs : d).map((x) => `  - ${x}`).join('\n')
-  return ISSUE_TEMPLATE.replace('{{RESOLVED}}', lines(resolved, DEFAULT_RESOLVED)).replace('{{UNRESOLVED}}', lines(unresolved, DEFAULT_UNRESOLVED))
+/**
+ * 提示词开头（我是谁、群里是什么人）：按部门，没配的用技术支持部的。
+ * 技术支持部那句不能改一个字：输入指纹带着整个提示词，改了会让以前分析过的全部重新调 AI。
+ */
+const TECH_INTRO = '你是 AI API 中转服务商的技术支持主管助手，负责把企业微信「对公群」（我方员工和客户在同一个群里）一天的聊天整理成一个个「客户问题」，并判断每个问题是谁处理的、解决了没有。'
+const DEPT_INTRO: Record<string, string> = {
+  // 渠道合作群：对面是上游供应商 / 合作伙伴；我方员工常常是提问、催办的一方（2026-12-04，渠道事业部还没出考核规则，先按通用标准整理）
+  channel: '你是 AI API 中转服务商的渠道事业部主管助手，负责把企业微信「渠道合作群」（我方渠道事业部等员工和渠道合作方——上游供应商、合作伙伴——在同一个群里）一天的聊天整理成一个个「客户问题」，并判断每个问题是谁处理的、解决了没有。\n' +
+    '下面说的「客户」都指群里的渠道合作方（不在员工名单里的人）。合作方提出的问题、需求算客户问题；我方员工向合作方反馈、催办的事情（资源 / 账号失效、故障、限流、计费核对、对账开票等）也算一个问题，处理人填跟进这件事的我方员工，解决没有看我方有没有把这件事跟进到位（拿到结论、办法或明确的后续安排）。'
 }
 
-const ISSUE_TEMPLATE = `你是 AI API 中转服务商的技术支持主管助手，负责把企业微信「对公群」（我方员工和客户在同一个群里）一天的聊天整理成一个个「客户问题」，并判断每个问题是谁处理的、解决了没有。
+/** 拼出完整提示词：没配置的用默认标准；deptCode 决定开头那段（不传 = 技术支持部） */
+export function buildIssuePrompt(resolved?: string[], unresolved?: string[], deptCode = ''): string {
+  const lines = (xs: string[] | undefined, d: string[]): string => (xs && xs.length ? xs : d).map((x) => `  - ${x}`).join('\n')
+  return ISSUE_TEMPLATE.replace('{{INTRO}}', () => DEPT_INTRO[deptCode] || TECH_INTRO)
+    .replace('{{RESOLVED}}', lines(resolved, DEFAULT_RESOLVED)).replace('{{UNRESOLVED}}', lines(unresolved, DEFAULT_UNRESOLVED))
+}
+
+const ISSUE_TEMPLATE = `{{INTRO}}
 
 ## 你会拿到
 - 群名、日期

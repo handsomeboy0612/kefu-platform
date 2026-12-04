@@ -2,7 +2,7 @@
   "name": "kefu-platform",
   "private": true,
   "version": "0.1.0",
-  "description": "客服考核数据平台（内网网页版）：客服部 + 技术支持部",
+  "description": "客服考核数据平台（内网网页版）：客服部 + 技术支持部 + 渠道事业部（只有对公群）",
   "scripts": {
     "dev:server": "tsx watch server/src/index.ts",
     "dev:web": "vite --config web/vite.config.ts",

@@ -8,7 +8,7 @@ export interface GroupConfig {
   /** keyword = 群名含关键词的群（空 = 全部），自动去掉全是员工的内部群；manual = 只算手动勾选的群 */
   roomFilterMode: 'keyword' | 'manual'
   roomKeyword: string
-  /** 按关键词选群时，群名含这些字的不算（如渠道合作群「云雾API渠道」，以后给渠道部单独做；消息照样由归档服务采集） */
+  /** 按关键词选群时，群名含这些字的不算（如渠道合作群，归渠道事业部；消息照样由归档服务采集） */
   excludeKeywords: string[]
   selectedRooms: string[]
   /** 群聊停多久（分钟）开始 AI 整理 */
@@ -24,7 +24,15 @@ export function parseRules(v: unknown): string[] {
   return list.map((x) => x.trim().replace(/^([-*•·]|\d+[.、)）])\s*/, '').trim().slice(0, 300)).filter(Boolean).slice(0, 20)
 }
 
-export const GROUP_DEFAULTS: GroupConfig = { roomFilterMode: 'keyword', roomKeyword: '', excludeKeywords: ['云雾API渠道'], selectedRooms: [], gapMin: 30, resolvedRules: [], unresolvedRules: [] }
+/**
+ * 群筛选默认值：一个群只归一个部门。渠道合作群（群名带「渠道」：「【云雾API渠道】…」116 个、「CodingRouter[X]云雾-渠道合作-svip」）
+ * 归渠道事业部，其他部门默认排除（2026-12-04 起；以前只排除「云雾API渠道」）
+ */
+export const GROUP_DEFAULTS: GroupConfig = { roomFilterMode: 'keyword', roomKeyword: '', excludeKeywords: ['渠道'], selectedRooms: [], gapMin: 30, resolvedRules: [], unresolvedRules: [] }
+const DEPT_GROUP_DEFAULTS: Record<string, Partial<GroupConfig>> = {
+  channel: { roomKeyword: '渠道', excludeKeywords: [] }
+}
+export const groupDefaults = (dept: Department): GroupConfig => ({ ...GROUP_DEFAULTS, ...DEPT_GROUP_DEFAULTS[dept.code] })
 
 /** 排除关键词：数组或「逗号 / 空格分开」的文字都行；去重、去空，最多 20 个 */
 export function parseKeywords(v: unknown): string[] {
@@ -48,10 +56,11 @@ export async function getGroupConfig(dept: Department): Promise<GroupConfig> {
   let v = row?.value
   if (typeof v === 'string') { try { v = JSON.parse(v) } catch { v = {} } }
   const r = (v && typeof v === 'object' ? v : {}) as Partial<GroupConfig>
+  const D = groupDefaults(dept)
   return {
     roomFilterMode: r.roomFilterMode === 'manual' ? 'manual' : 'keyword',
-    roomKeyword: typeof r.roomKeyword === 'string' ? r.roomKeyword : '',
-    excludeKeywords: r.excludeKeywords === undefined ? GROUP_DEFAULTS.excludeKeywords : parseKeywords(r.excludeKeywords),
+    roomKeyword: typeof r.roomKeyword === 'string' ? r.roomKeyword : D.roomKeyword,
+    excludeKeywords: r.excludeKeywords === undefined ? D.excludeKeywords : parseKeywords(r.excludeKeywords),
     selectedRooms: Array.isArray(r.selectedRooms) ? r.selectedRooms.map(String) : [],
     gapMin: Number(r.gapMin) >= 5 && Number(r.gapMin) <= 240 ? Math.round(Number(r.gapMin)) : 30,
     resolvedRules: parseRules(r.resolvedRules),

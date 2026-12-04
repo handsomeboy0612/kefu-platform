@@ -3,6 +3,7 @@
  * 部门只能看到负责客服在本部门的会话。
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
+import { issueScoreOverrides, pctOf } from '../issues/score-overrides'
 import { HttpError, resolveDepartment, type Department } from '../auth'
 import { query } from '../db'
 import { deptProjectId } from '../members'
@@ -91,11 +92,14 @@ const toView = (r: SessionDbRow): Record<string, unknown> => ({
 async function withIssueScore(dept: Department, list: Array<Record<string, unknown>>): Promise<Array<Record<string, unknown>>> {
   if (dept.kpiTemplate !== 'tech' || !list.some((x) => x.source === 'wg')) return list
   const P = ((await getRules(dept)).rules as TechRules).part2
+  // 主管在群问题评分明细里改过的分
+  const ovs = await issueScoreOverrides(dept.id)
   return list.map((x) => {
     if (x.source !== 'wg') return x
     const s = issueScore(P, {
       firstSec: x.issueFirstSec as number | null, firstFrom: Number(x.issueFirstFrom) || 0, avgSec: x.issueAvgSec as number | null, status: String(x.issueStatus || ''),
-      resolveSec: x.issueResolveSec as number | null, syncGapSec: x.issueSyncGapSec as number | null, upstream: !!x.issueUpstream
+      resolveSec: x.issueResolveSec as number | null, syncGapSec: x.issueSyncGapSec as number | null, upstream: !!x.issueUpstream,
+      ov: pctOf(ovs.get(Number(x.issueId)))
     })
     return { ...x, issueScore: s.score, issueParts: s.parts }
   })

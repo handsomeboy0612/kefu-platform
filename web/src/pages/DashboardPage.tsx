@@ -133,6 +133,8 @@ const DashboardPage: React.FC = () => {
   }, [data, sortBy])
 
   if (!dept) return null
+  // 只有对公群的部门（渠道事业部）：没有在线咨询，只看群问题
+  const web = dept.webChat !== false
   const s = data?.summary
   const net = s ? s.good - s.bad : 0
 
@@ -154,9 +156,9 @@ const DashboardPage: React.FC = () => {
     <div className="page">
       <PageHeader
         title="统计看板"
-        desc={dept.groupChat ? '在线咨询的会话量、客户好评差评和 AI 质检；对公群的群问题单独统计，口径和绩效第二项一致。' : '会话量、客户好评差评和 AI 质检，按天和按客服看。'}
+        desc={!web ? 'AI 从本部门群里整理出的群问题：数量、解决情况、首响和处理时效，按天和按人看。' : dept.groupChat ? '在线咨询的会话量、客户好评差评和 AI 质检；对公群的群问题单独统计，口径和绩效第二项一致。' : '会话量、客户好评差评和 AI 质检，按天和按客服看。'}
         scope={dept.name}
-        scopeHint="按会话开始时间统计 · 好评 = 4~5 星，差评 = 1~2 星 · 北京时间"
+        scopeHint={web ? '按会话开始时间统计 · 好评 = 4~5 星，差评 = 1~2 星 · 北京时间' : '按客户第一次提问的时间统计 · 只算本部门成员处理的 · 北京时间'}
       />
 
       <div className="dash-filters">
@@ -175,12 +177,17 @@ const DashboardPage: React.FC = () => {
           <DatePicker type="dateRange" value={range} style={{ width: 260 }}
             onChange={(v) => { if (Array.isArray(v) && v[0] && v[1]) setRange([v[0] as Date, v[1] as Date]) }} />
         )}
-        <Checkbox checked={onlyAssessed} onChange={(e) => setOnlyAssessed(!!e.target.checked)}>只看参与考核的客服</Checkbox>
+        {dept.kpiTemplate !== 'none' && <Checkbox checked={onlyAssessed} onChange={(e) => setOnlyAssessed(!!e.target.checked)}>只看参与考核的客服</Checkbox>}
         {loading && <Spin size="small" />}
       </div>
 
-      {!data && !loading && <div className="notice">本部门还没有填 SaleSmartly 项目，或者还没有同步数据。</div>}
-      {data && s && (
+      {!data && !loading && <div className="notice">{web ? '本部门还没有填 SaleSmartly 项目，或者还没有同步数据。' : '还没有数据。'}</div>}
+      {data && !web && data.group && (
+        <div className="stack" style={{ opacity: loading ? 0.6 : 1, transition: 'opacity .2s' }}>
+          <GroupSection g={data.group} />
+        </div>
+      )}
+      {data && s && web && (
         <div className="stack" style={{ opacity: loading ? 0.6 : 1, transition: 'opacity .2s' }}>
           {data.group && <div className="panel-title" style={{ margin: '4px 0 -4px' }}>在线咨询（SaleSmartly）</div>}
           <div className="stat-row">

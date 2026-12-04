@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react'
-import { Button, DatePicker, Input, Modal, Radio, RadioGroup, Select, SideSheet, Spin, Table, Toast, Tooltip } from '@douyinfe/semi-ui'
+import { Button, DatePicker, Input, InputNumber, Modal, Popconfirm, Radio, RadioGroup, Select, SideSheet, Spin, Table, Toast, Tooltip } from '@douyinfe/semi-ui'
 import { IconSearch } from '@douyinfe/semi-icons'
 import { api } from '../api'
 import { useAuth } from '../auth'
@@ -35,6 +35,7 @@ interface Detail {
   issue: Issue & { helpers: string[]; resolvedMsgId: string; avgReplySec: number | null; score: number | null; scoreParts: Record<string, number | null> | null; breakdown: Breakdown | null }
   messages: Array<{ id: string; senderType: string; senderName: string; content: string; sendTime: number; isResolved: boolean; feedbackKind: string }>
   feedback: Fb[]
+  scoreLogs?: ScoreLog[]
 }
 
 const STATUS_TEXT: Record<string, string> = { resolved: '已解决', unresolved: '未解决', ticketed: '已转工单', unknown: '判断不了', handed: '交接完整', handed_part: '交接不完整' }
@@ -62,13 +63,92 @@ export const FeedbackRow: React.FC<{ f: Fb; onOpen?: (issueId: number) => void }
   </div>
 )
 
-/** 评分明细：像网页会话的 AI 质检那样，一项项列出得分和扣分原因 */
+/** 评分明细：像网页会话的 AI 质检那样，一项项列出得分和扣分原因；主管可以逐项改分 */
+interface BdItem {
+  key: string; name: string; full: number; score: number | null; value: string; rule: string
+  adjusted?: { system: number | null; reason: string; by: string; at: number }
+}
 interface Breakdown {
-  items: Array<{ key: string; name: string; full: number; score: number | null; value: string; rule: string }>
+  items: BdItem[]
   deductions: Array<{ name: string; points: number; detail: string }>
   score: number | null
 }
-const BreakdownCard: React.FC<{ b: Breakdown }> = ({ b }) => (
+interface ScoreLog { item: string; itemName: string; action: string; full: number; system: number | null; before: number | null; after: number | null; reason: string; by: string; at: number }
+
+/** 改评分明细里的一项：填改后分数和理由，或恢复系统分；下面列这个问题的改分记录 */
+const ItemAdjustModal: React.FC<{ deptCode: string; issueId: number; item: BdItem | null; logs: ScoreLog[]; onClose: (changed: boolean) => void }> = ({ deptCode, issueId, item, logs, onClose }) => {
+  const [score, setScore] = useState<number | undefined>(undefined)
+  const [reason, setReason] = useState('')
+  const [saving, setSaving] = useState(false)
+  useEffect(() => {
+    if (!item) return
+    setScore(item.adjusted ? item.score ?? undefined : undefined)
+    setReason(item.adjusted?.reason || '')
+  }, [item])
+  if (!item) return null
+  const system = item.adjusted ? item.adjusted.system : item.score
+  const send = async (clear: boolean): Promise<void> => {
+    if (!clear) {
+      if (score === undefined || Number.isNaN(score)) { Toast.warning('填改后的分数'); return }
+      if (reason.trim().length < 2) { Toast.warning('写一下改分的理由'); return }
+    }
+    setSaving(true)
+    try {
+      await api(`/api/issues/${issueId}/score`, { method: 'PUT', query: { dept: deptCode }, body: { item: item.key, score: clear ? null : score, reason: clear ? '' : reason.trim() } })
+      Toast.success(clear ? '已恢复系统分' : '已改分')
+      onClose(true)
+    } catch (err) {
+      Toast.error((err as Error).message)
+    } finally {
+      setSaving(false)
+    }
+  }
+  const mine = logs.filter((l) => l.item === item.key)
+  return (
+    <Modal
+      title={`改分 · ${item.name}`}
+      visible
+      width={520}
+      onCancel={() => onClose(false)}
+      footer={
+        <>
+          {item.adjusted && (
+            <Popconfirm title="恢复系统分？" content={`恢复成系统算的${system == null ? '「不算」' : ` ${system} 分`}，改分记录会保留。`} onConfirm={() => void send(true)}>
+              <Button type="danger" theme="borderless" style={{ marginRight: 'auto' }}>恢复系统分</Button>
+            </Popconfirm>
+          )}
+          <Button onClick={() => onClose(false)}>取消</Button>
+          <Button theme="solid" loading={saving} onClick={() => void send(false)}>保存</Button>
+        </>
+      }
+    >
+      <div className="stack" style={{ gap: 12, paddingBottom: 8 }}>
+        <div className="form-hint" style={{ margin: 0 }}>
+          {item.value}（{item.rule}）。系统分 <b>{system == null ? '不算' : `${system} / ${item.full}`}</b>{item.adjusted ? `，现在是改过的 ${item.score}` : ''}。
+          改的分算进处理人的第二项（{item.key === 'closure' ? '闭环率按改后的计分算' : `${item.name}按改后的分平均`}），会话记录里的单题分也跟着变；绩效报表要重新生成才会算进去。
+        </div>
+        <div className="manual-row">
+          <span>改后分数<em>0 ~ {item.full}</em></span>
+          <InputNumber min={0} max={item.full} step={0.5} value={score} onChange={(v) => setScore(v === '' ? undefined : Number(v))} style={{ width: 120 }} suffix="分" />
+        </div>
+        <Input placeholder="理由（必填，写清楚为什么改）" value={reason} onChange={setReason} maxLength={500} />
+        {mine.length > 0 && (
+          <div>
+            <div className="manual-title">这一项的改分记录</div>
+            {mine.map((l, k) => (
+              <div key={k} className="kpi-cell-sub" style={{ padding: '2px 0' }}>
+                {fmtTime(l.at).slice(5, 16)} · {l.by}：{l.action === 'clear' ? `恢复系统分（${l.before ?? '不算'} → ${l.system ?? '不算'}）` : `${l.before ?? '不算'} → ${l.after}（系统分 ${l.system ?? '不算'}）`}
+                {l.reason ? ` · ${l.reason}` : ''}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </Modal>
+  )
+}
+
+const BreakdownCard: React.FC<{ b: Breakdown; onEdit?: (i: BdItem) => void }> = ({ b, onEdit }) => (
   <div className="score-card">
     <div className="panel-head" style={{ marginBottom: 4 }}>
       <div className="panel-title" style={{ margin: 0, fontSize: 14 }}>评分明细（按「考核规则 → 第二项」算）</div>
@@ -85,6 +165,12 @@ const BreakdownCard: React.FC<{ b: Breakdown }> = ({ b }) => (
                 : <b style={{ color: i.score < i.full ? '#9C3B26' : '#2F6B47' }}>{i.score}</b>}
               <span className="form-hint" style={{ margin: 0 }}> / {i.full}</span>
               {i.score !== null && i.score < i.full && <div className="kpi-cell-sub" style={{ color: '#9C3B26' }}>扣 {Math.round((i.full - i.score) * 10) / 10}</div>}
+              {i.adjusted && (
+                <Tooltip content={<div style={{ maxWidth: 300 }}>原系统分 {i.adjusted.system ?? '不算'}<br />理由：{i.adjusted.reason}<br />{i.adjusted.by} · {fmtTime(i.adjusted.at).slice(0, 16)}</div>}>
+                  <div><span className="pill-tag warning">已调整 · 原 {i.adjusted.system ?? '不算'}</span></div>
+                </Tooltip>
+              )}
+              {onEdit && <div><a className="copyable-name kpi-adjust" onClick={() => onEdit(i)}>改分</a></div>}
             </td>
           </tr>
         ))}
@@ -127,9 +213,10 @@ export const ScoreParts: React.FC<{ parts: Record<string, number | null> | null 
   </div>
 )
 
-/** 群问题详情：AI 的判断、评分明细、客户反馈、聊天记录（只看，不能改） */
-export const IssueDrawer: React.FC<{ deptCode: string; id: number | null; onClose: () => void }> = ({ deptCode, id, onClose }) => {
+/** 群问题详情：AI 的判断、评分明细（主管可以逐项改分）、客户反馈、聊天记录 */
+export const IssueDrawer: React.FC<{ deptCode: string; id: number | null; onClose: () => void; onChanged?: () => void }> = ({ deptCode, id, onClose, onChanged }) => {
   const [d, setD] = useState<Detail | null>(null)
+  const [editing, setEditing] = useState<BdItem | null>(null)
   const load = useCallback(() => {
     if (!id) return
     api<Detail>(`/api/issues/${id}`, { query: { dept: deptCode } })
@@ -154,12 +241,15 @@ export const IssueDrawer: React.FC<{ deptCode: string; id: number | null; onClos
                 <span>处理时效</span>
                 <b>{sec(i.resolveSec)}{i.resolveSec != null && i.resolveSec > 3600 && <em>（期间最长 {sec(i.syncGapSec)} 没同步进度）</em>}</b>
               </div>
-              <div>
-                <span>单题分</span>
-                <Tooltip content={<ScoreParts parts={i.scoreParts} />}>
-                  <b style={{ color: i.score == null ? undefined : scoreColor(i.score) }}>{i.score == null ? '—' : i.score}</b>
-                </Tooltip>
-              </div>
+              {/* 没有绩效考核的部门（渠道事业部）不算单题分 */}
+              {i.scoreParts && (
+                <div>
+                  <span>单题分</span>
+                  <Tooltip content={<ScoreParts parts={i.scoreParts} />}>
+                    <b style={{ color: i.score == null ? undefined : scoreColor(i.score) }}>{i.score == null ? '—' : i.score}</b>
+                  </Tooltip>
+                </div>
+              )}
               <div>
                 <span>难度</span>
                 <b>{i.difficultyText}</b>
@@ -171,7 +261,11 @@ export const IssueDrawer: React.FC<{ deptCode: string; id: number | null; onClos
               {i.evidence && <div style={{ gridColumn: '1 / -1' }}><span>依据原话</span><b style={{ fontWeight: 400 }}>「{i.evidence}」</b></div>}
             </div>
           </div>
-          {i.breakdown && <BreakdownCard b={i.breakdown} />}
+          {i.breakdown && <BreakdownCard b={i.breakdown} onEdit={setEditing} />}
+          {id && (
+            <ItemAdjustModal deptCode={deptCode} issueId={id} item={editing} logs={d.scoreLogs || []}
+              onClose={(changed) => { setEditing(null); if (changed) { load(); onChanged?.() } }} />
+          )}
           {d.feedback.length > 0 && (
             <div className="score-card">
               <div className="panel-title" style={{ margin: 0, fontSize: 14 }}>客户反馈（AI 标出并判断计不计入）</div>
@@ -300,7 +394,7 @@ const IssuesPage: React.FC = () => {
         title="群问题"
         desc="AI 把对公群的聊天按「客户问题」整理出来：谁实际处理的、解决没有、依据哪句原话。首响、处理时效由程序按消息时间算。"
         scope={dept.name}
-        scopeHint="计入技术支持部第二项（对公群）· 每 10 分钟同步群消息，一个群聊天停下 30 分钟就自动分析（当天也分析）"
+        scopeHint={`${dept.kpiTemplate === 'tech' ? '计入技术支持部第二项（对公群）· ' : ''}每 10 分钟同步群消息，一个群聊天停下 30 分钟就自动分析（当天也分析）`}
         extra={
           <>
             {data?.analysis.progress
@@ -316,7 +410,9 @@ const IssuesPage: React.FC = () => {
       />
 
       <div className="notice" style={{ marginTop: 0 }}>
-        技术支持部第二项（对公群）按这里的群问题计分，完全以 AI 的判断为准：处理人、是否解决、难度、交接、依赖上游、客户投诉都由 AI 判断，首响、处理时效、晾着客户由程序按消息时间算。
+        {dept.kpiTemplate === 'tech'
+          ? '技术支持部第二项（对公群）按这里的群问题计分，完全以 AI 的判断为准：处理人、是否解决、难度、交接、依赖上游、客户投诉都由 AI 判断，首响、处理时效、晾着客户由程序按消息时间算。'
+          : `${dept.name}的群问题目前只用来看聊天、了解情况，不计分。处理人、是否解决等由 AI 判断，首响、处理时效由程序按消息时间算；只有在「设置 → 成员」里勾选的人处理的问题才挂到本部门。`}
         AI 判断「是否解决」的标准在「设置 → 对公群 → 是否解决的标准」里改。今天的问题聊天还在继续，可能还会变。
         {!!data?.feedbackCounted && <div style={{ marginTop: 6 }}>AI 判断计入的客户投诉 / 抱怨 / 表扬 {data.feedbackCounted} 条，在下面「客户反馈」里看。</div>}
       </div>
@@ -382,7 +478,7 @@ const IssuesPage: React.FC = () => {
         <div className="footnote">分析失败的群·天（下次同步会自动重试，同样的输入失败 3 次后不再自动试）：{data.analysis.failures.map((f) => `${f.day} ${f.error.slice(0, 40)}`).join('；')}</div>
       )}
 
-      <IssueDrawer deptCode={dept.code} id={openId} onClose={() => setOpenId(null)} />
+      <IssueDrawer deptCode={dept.code} id={openId} onClose={() => setOpenId(null)} onChanged={() => void load()} />
       <Modal title="重新分析" visible={reOpen} onCancel={() => setReOpen(false)} onOk={() => void reanalyze()} okText="开始">
         <div className="stack" style={{ gap: 12, paddingBottom: 8 }}>
           <div className="notice" style={{ marginTop: 0 }}>平时每 10 分钟同步一次群消息，聊完的群自动分析，没有新消息的直接用上次结果，不重复花钱。改了员工挂靠、群筛选后可以在这里重跑。</div>

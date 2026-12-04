@@ -34,14 +34,18 @@ const SettingsPage: React.FC = () => {
             <div style={{ paddingTop: 20 }}><GroupSettingsTab /></div>
           </TabPane>
         )}
-        <TabPane tab="AI 质检" itemKey="quality">
-          <div style={{ paddingTop: 20 }}><QualityTab /></div>
-        </TabPane>
-        <TabPane tab="考核规则" itemKey="kpi">
-          <div style={{ paddingTop: 20 }}>
-            <KpiRulesTab />
-          </div>
-        </TabPane>
+        {dept?.webChat !== false && (
+          <TabPane tab="AI 质检" itemKey="quality">
+            <div style={{ paddingTop: 20 }}><QualityTab /></div>
+          </TabPane>
+        )}
+        {dept?.kpiTemplate !== 'none' && (
+          <TabPane tab="考核规则" itemKey="kpi">
+            <div style={{ paddingTop: 20 }}>
+              <KpiRulesTab />
+            </div>
+          </TabPane>
+        )}
         {isAdmin && (
           <TabPane tab="账号" itemKey="accounts">
             <div style={{ paddingTop: 20 }}><AccountsTab /></div>

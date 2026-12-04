@@ -4,6 +4,7 @@
  * - AI 质检：按会话时间和时段有重叠的已评分会话
  */
 import type { GroupFeedback, GroupStats, GroupThread } from './calc-tech'
+import { issueScoreOverrides, pctOf } from '../issues/score-overrides'
 import { query } from '../db'
 
 /** 预筛：分配时间一定不早于开始时间，按开始时间先圈一个范围走索引（往前多放 7 天） */
@@ -113,12 +114,12 @@ export interface IssueCredit { sysUserId: number; name: string; participate: boo
  */
 export async function issueCredits(projectId: string, deptId: number, begin: number, end: number): Promise<IssueCredit[]> {
   const rows = await query<{
-    sys_user_id: number; room_id: string; nickname: string; participate: number; active: number; at: number
+    sys_user_id: number; room_id: string; nickname: string; participate: number; active: number; at: number; issue_id: number
     issue_status: string; issue_first_sec: number | null; issue_avg_sec: number | null; issue_resolve_sec: number | null; issue_sync_gap_sec: number | null
     issue_difficulty: number; issue_handed_from_sys: number; issue_handover: string; issue_upstream: number; issue_ignored1h: number; issue_ignored2h: number; issue_first_from: number
     hf_name: string | null; hf_participate: number | null; hf_active: number | null
   }>(
-    `SELECT s.sys_user_id, s.room_id, m.nickname, m.participate, m.active, s.assign_time at, s.issue_status, s.issue_first_sec, s.issue_avg_sec,
+    `SELECT s.sys_user_id, s.room_id, m.nickname, m.participate, m.active, s.assign_time at, s.issue_id, s.issue_status, s.issue_first_sec, s.issue_avg_sec,
             s.issue_resolve_sec, s.issue_sync_gap_sec, s.issue_difficulty, s.issue_handed_from_sys, s.issue_handover, s.issue_upstream,
             s.issue_ignored1h, s.issue_ignored2h, s.issue_first_from,
             h.nickname hf_name, h.participate hf_participate, h.active hf_active
@@ -129,6 +130,8 @@ export async function issueCredits(projectId: string, deptId: number, begin: num
     [deptId, deptId, projectId, begin, end]
   )
   const n = (v: number | null): number | null => (v == null ? null : Number(v))
+  // 主管在群问题评分明细里改的分（只算在处理人那一份上）
+  const ovs = await issueScoreOverrides(deptId)
   const out: IssueCredit[] = []
   for (const r of rows) {
     const difficulty = Number(r.issue_difficulty) || 1
@@ -139,7 +142,8 @@ export async function issueCredits(projectId: string, deptId: number, begin: num
       thread: {
         firstSec: n(r.issue_first_sec), firstFrom: Number(r.issue_first_from) || 0, avgSec: n(r.issue_avg_sec), status: r.issue_status || 'unknown', resolveSec: n(r.issue_resolve_sec),
         syncGapSec: n(r.issue_sync_gap_sec), difficulty, upstream: !!Number(r.issue_upstream), share: full ? 0.5 : 1,
-        ignored1h: Number(r.issue_ignored1h) || 0, ignored2h: Number(r.issue_ignored2h) || 0
+        ignored1h: Number(r.issue_ignored1h) || 0, ignored2h: Number(r.issue_ignored2h) || 0,
+        ov: pctOf(ovs.get(Number(r.issue_id)))
       }
     })
     if (handed) {

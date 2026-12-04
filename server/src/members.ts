@@ -2,6 +2,7 @@
  * 客服成员：从 SaleSmartly 拉取、分部门、班次、是否参与考核。
  *
  * - 成员按 (SaleSmartly 项目, sys_user_id) 存；部门看的是自己 SaleSmartly 设置里那个项目的成员
+ * - 没有在线客服的部门（渠道事业部）不从 SaleSmartly 拉，成员由总管理员勾选企业微信员工（wecom-members.ts）
  * - 一个人只属于一个部门。第一次拉到时按分组名自动分（技术支持 / 研发等 → 技术支持部，其余 → 客服部），
  *   之后只有总管理员能改
  * - 班次存 NULL 表示按分组名自动判断；参与考核默认开
@@ -87,10 +88,16 @@ export function toView(r: MemberRow, depts: Department[]): MemberView {
   }
 }
 
-/** 部门当前 SaleSmartly 项目 ID（没配返回空串） */
+/**
+ * 部门成员的「项目」：有在线客服的部门 = 自己 SaleSmartly 设置里的项目 ID（没配返回空串）；
+ * 没有在线客服的部门（渠道事业部）= 'wecom:部门代码'，成员是管理员勾选的企业微信员工（见 wecom-members.ts）
+ */
 export async function deptProjectId(dept: Department): Promise<string> {
+  if (!dept.webChat) return wecomProjectId(dept)
   return (await getDeptSetting(dept.code, 'salesmartly')).projectId
 }
+
+export const wecomProjectId = (dept: Department): string => `wecom:${dept.code}`
 
 /**
  * 新成员默认分到哪个部门：只在用同一个 SaleSmartly 项目的部门里挑。
@@ -114,6 +121,7 @@ export interface PullResult {
 
 /** 用某部门的 SaleSmartly 设置拉一次成员，写进 members 表 */
 export async function pullMembers(dept: Department): Promise<PullResult> {
+  if (!dept.webChat) throw new Error(`${dept.name}没有 SaleSmartly，成员由总管理员勾选企业微信员工`)
   const cfg = await getDeptSetting(dept.code, 'salesmartly')
   const list = await new SalesmartlyClient(cfg).getAllMembers()
   if (!list.length) throw new Error('SaleSmartly 返回的成员是空的，先不更新，免得把所有人都标成已离开')
