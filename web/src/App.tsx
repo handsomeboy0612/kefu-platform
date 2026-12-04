@@ -24,11 +24,11 @@ const Placeholder: React.FC<{ title: string; desc: string }> = ({ title, desc })
   )
 }
 
-/** groupChatOnly = 只有开了对公群的部门有；webChatOnly = 只有有在线客服（SaleSmartly）的部门有；kpiOnly = 只有有绩效考核的部门有 */
-interface NavItem { path: string; text: string; desc: string; groupChatOnly?: boolean; webChatOnly?: boolean; kpiOnly?: boolean }
+/** groupChatOnly = 只有开了对公群的部门有；kpiOnly = 只有有绩效考核的部门有。会话记录各部门都有：没有在线客服的（渠道事业部）只列对公群的群问题 */
+interface NavItem { path: string; text: string; desc: string; groupChatOnly?: boolean; kpiOnly?: boolean }
 
 const NAV_ITEMS: NavItem[] = [
-  { path: '/sessions', text: '会话记录', desc: '查看 SaleSmartly 会话和 AI 质检评分，按客服、时间、评分筛选。', webChatOnly: true },
+  { path: '/sessions', text: '会话记录', desc: '查看 SaleSmartly 会话和 AI 质检评分，按客服、时间、评分筛选。' },
   { path: '/dashboard', text: '统计看板', desc: '按客服看接待量、首响时长和质检得分的变化。' },
   { path: '/kpi', text: '绩效考核', desc: '按本部门的考核规则，汇总每位客服的得分。', kpiOnly: true },
   { path: '/issues', text: '群问题', desc: 'AI 从对公群聊天里整理出的客户问题。', groupChatOnly: true },
@@ -48,9 +48,8 @@ const Shell: React.FC = () => {
   const { user, departments, dept, setDeptCode, logout } = useAuth()
   const navigate = useNavigate()
   if (!user) return null
-  const items = NAV_ITEMS.filter((i) => (!i.groupChatOnly || dept?.groupChat) && (!i.webChatOnly || dept?.webChat !== false) && (!i.kpiOnly || dept?.kpiTemplate !== 'none'))
-  // 首页：有在线客服的看会话记录，只有对公群的（渠道事业部）看群问题
-  const home = items.find((i) => i.path === (dept?.webChat === false ? '/issues' : '/sessions'))?.path || items[0].path
+  const items = NAV_ITEMS.filter((i) => (!i.groupChatOnly || dept?.groupChat) && (!i.kpiOnly || dept?.kpiTemplate !== 'none'))
+  const home = items[0].path
   const roleText = user.role === 'admin' ? '总管理员' : `${dept?.name || ''}主管`
 
   return (

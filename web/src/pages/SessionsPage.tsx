@@ -76,7 +76,9 @@ const AI_OPTIONS = [
 /** embedded：嵌在别的页面里（对公群页），不显示页头；fixedSource：固定只看某个来源 */
 const SessionsPage: React.FC<{ embedded?: boolean; fixedSource?: 'ss' | 'wg' }> = ({ embedded, fixedSource }) => {
   const { dept } = useAuth()
-  const [source, setSource] = useState<'' | 'ss' | 'wg'>(fixedSource || '')
+  // 没有在线客服的部门（渠道事业部）：只有对公群的群问题，SaleSmartly 的同步、满意度、AI 质检、渠道都不显示
+  const web = dept?.webChat !== false
+  const [source, setSource] = useState<'' | 'ss' | 'wg'>(fixedSource || (web ? '' : 'wg'))
   const today = new Date()
   const [range, setRange] = useState<[Date, Date]>([new Date(today.getFullYear(), today.getMonth(), 1), today])
   const [member, setMember] = useState<number | ''>('')
@@ -85,8 +87,8 @@ const SessionsPage: React.FC<{ embedded?: boolean; fixedSource?: 'ss' | 'wg' }> 
   const [aiFilter, setAiFilter] = useState('')
   const [keyword, setKeyword] = useState('')
   const [kwApplied, setKwApplied] = useState('')
-  // 默认只看参与考核的人（和桌面版一致：桌面版连不参与考核的人的会话都不同步）
-  const [onlyAssessed, setOnlyAssessed] = useState(true)
+  // 默认只看参与考核的人（和桌面版一致：桌面版连不参与考核的人的会话都不同步）；没有绩效考核的部门不分
+  const [onlyAssessed, setOnlyAssessed] = useState(dept?.kpiTemplate !== 'none')
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
   const [data, setData] = useState<ListResp | null>(null)
@@ -187,7 +189,7 @@ const SessionsPage: React.FC<{ embedded?: boolean; fixedSource?: 'ss' | 'wg' }> 
 
   const columns = useMemo(() => [
     {
-      title: '客户', dataIndex: 'customerName', width: 360,
+      title: web ? '客户' : '群 / 问题', dataIndex: 'customerName', width: 360,
       render: (v: string, r: SessionItem) => (
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
           <span className="avatar-dot">{(v || '?').charAt(0)}</span>
@@ -204,23 +206,23 @@ const SessionsPage: React.FC<{ embedded?: boolean; fixedSource?: 'ss' | 'wg' }> 
       )
     },
     {
-      title: '接待客服', dataIndex: 'memberName', width: 130,
+      title: web ? '接待客服' : '处理人', dataIndex: 'memberName', width: 130,
       render: (v: string, r: SessionItem) => (
         <span>
           <span className="pill-tag">{v || '—'}</span>
-          {!r.participate && <div className="form-hint" style={{ margin: '2px 0 0' }}>不参与考核</div>}
+          {!r.participate && web && <div className="form-hint" style={{ margin: '2px 0 0' }}>不参与考核</div>}
           {r.issueDuty && <div className="form-hint" style={{ margin: '2px 0 0' }}>被 @ 没回复</div>}
         </span>
       )
     },
-    {
+    ...(web ? [{
       title: '渠道', dataIndex: 'channel', width: 110,
       render: (v: number, r: SessionItem) => r.source === 'wg'
         ? <Tooltip content="对公群里的一个客户问题：AI 把群聊按问题整理好，看谁实际处理的、解决没有（群聊停下 30 分钟后整理，今天的还可能变）。分数是单题分，按第二项规则算，计入技术支持部绩效第二项。"><span><span className="pill-tag muted">企微群</span><div className="kpi-cell-sub">AI 整理</div></span></Tooltip>
         : <span className="pill-tag muted">{channelName(v)}</span>
-    },
+    }] : []),
     {
-      title: '会话时间', dataIndex: 'startTime', width: 130,
+      title: web ? '会话时间' : '开始时间', dataIndex: 'startTime', width: 130,
       render: (t: number, r: SessionItem) => (
         <div>
           <div>{fmtTime(t).slice(5)}</div>
@@ -228,9 +230,9 @@ const SessionsPage: React.FC<{ embedded?: boolean; fixedSource?: 'ss' | 'wg' }> 
         </div>
       )
     },
-    { title: '满意度', dataIndex: 'starScore', width: 120, render: (v: number, r: SessionItem) => (r.source === 'wg' ? <span className="form-hint" style={{ margin: 0 }}>群聊无评价</span> : <Stars v={v} />) },
+    ...(web ? [{ title: '满意度', dataIndex: 'starScore', width: 120, render: (v: number, r: SessionItem) => (r.source === 'wg' ? <span className="form-hint" style={{ margin: 0 }}>群聊无评价</span> : <Stars v={v} />) }] : []),
     {
-      title: 'AI 质检', key: 'ai', width: 150,
+      title: web ? 'AI 质检' : '解决情况', key: 'ai', width: 150,
       render: (_: unknown, r: SessionItem) => {
         if (r.source === 'wg') {
           return (
@@ -270,7 +272,7 @@ const SessionsPage: React.FC<{ embedded?: boolean; fixedSource?: 'ss' | 'wg' }> 
         </span>
       )
     }
-  ], [scoringIds, scoreRow, open])
+  ], [scoringIds, scoreRow, open, web])
 
   if (!dept) return null
   const last = status?.lastSuccess
@@ -281,10 +283,12 @@ const SessionsPage: React.FC<{ embedded?: boolean; fixedSource?: 'ss' | 'wg' }> 
     <div className={embedded ? 'stack' : 'page'}>
       {!embedded && <PageHeader
         title="会话记录"
-        desc={dept.groupChat ? '在线咨询（SaleSmartly）的会话和 AI 质检评分；对公群按 AI 整理出的客户问题列出，挂在处理人名下。' : '查看 SaleSmartly 会话、聊天记录和 AI 质检评分，按客服、时间、满意度筛选。'}
+        desc={!web
+          ? '对公群里 AI 整理出的群问题，一个问题一行，挂在处理人名下；点开看 AI 的判断和聊天记录。只列本部门成员处理的，没人处理、其他部门处理的在「群问题」里看。'
+          : dept.groupChat ? '在线咨询（SaleSmartly）的会话和 AI 质检评分；对公群按 AI 整理出的客户问题列出，挂在处理人名下。' : '查看 SaleSmartly 会话、聊天记录和 AI 质检评分，按客服、时间、满意度筛选。'}
         scope={dept.name}
-        scopeHint="只显示本部门客服接待的会话 · 按会话开始时间筛选 · 北京时间"
-        extra={
+        scopeHint={web ? '只显示本部门客服接待的会话 · 按会话开始时间筛选 · 北京时间' : '按问题开始时间筛选 · 每 10 分钟同步群消息，群聊停下 30 分钟后 AI 整理 · 北京时间'}
+        extra={web ? (
           <>
             {status?.progress
               ? <SyncProgressLine p={status.progress} />
@@ -295,14 +299,14 @@ const SessionsPage: React.FC<{ embedded?: boolean; fixedSource?: 'ss' | 'wg' }> 
             </div>
             <Button onClick={() => { reloadStatus(); setSyncOpen(true) }}>同步数据</Button>
           </>
-        }
+        ) : undefined}
       />}
 
-      {noProject && <div className="notice">本部门还没有填 SaleSmartly 项目，先到「设置 → 数据源与 AI」里填好。</div>}
+      {noProject && web && <div className="notice">本部门还没有填 SaleSmartly 项目，先到「设置 → 数据源与 AI」里填好。</div>}
 
       <div className="panel filter-panel">
         <div className="filter-item">
-          <span className="form-label">会话日期</span>
+          <span className="form-label">{web ? '会话日期' : '问题日期'}</span>
           <DatePicker
             type="dateRange"
             value={range}
@@ -311,65 +315,75 @@ const SessionsPage: React.FC<{ embedded?: boolean; fixedSource?: 'ss' | 'wg' }> 
           />
         </div>
         <div className="filter-item">
-          <span className="form-label">接待客服</span>
+          <span className="form-label">{web ? '接待客服' : '处理人'}</span>
           <Select
             filter
             showClear
-            placeholder="全部客服（可输入搜索）"
+            placeholder={web ? '全部客服（可输入搜索）' : '全部（可输入搜索）'}
             value={member === '' ? undefined : member}
             onChange={(v) => resetPage(setMember)(v === undefined ? '' : Number(v))}
-            optionList={filters.members.map((m) => ({ value: m.sysUserId, label: m.participate ? m.nickname : `${m.nickname}（不参与考核）` }))}
+            optionList={filters.members.map((m) => ({ value: m.sysUserId, label: m.participate || !web ? m.nickname : `${m.nickname}（不参与考核）` }))}
             style={{ width: 200 }}
           />
         </div>
-        {dept.groupChat && !fixedSource && (
+        {dept.groupChat && !fixedSource && web && (
           <div className="filter-item">
             <span className="form-label">来源</span>
             <Select value={source} onChange={(v) => resetPage(setSource)((v || '') as '' | 'ss' | 'wg')} style={{ width: 130 }}
               optionList={[{ value: '', label: '全部' }, { value: 'ss', label: '在线咨询' }, { value: 'wg', label: '对公群' }]} />
           </div>
         )}
-        <div className="filter-item">
-          <span className="form-label">渠道</span>
-          <Select
-            showClear
-            placeholder="全部渠道"
-            value={channel === '' ? undefined : channel}
-            onChange={(v) => resetPage(setChannel)(v === undefined ? '' : Number(v))}
-            optionList={filters.channels.map((c) => ({ value: c, label: channelName(c) }))}
-            style={{ width: 130 }}
-          />
-        </div>
-        <div className="filter-item">
-          <span className="form-label">满意度</span>
-          <Select value={star} onChange={(v) => resetPage(setStar)(String(v ?? ''))} optionList={STAR_OPTIONS} style={{ width: 150 }} />
-        </div>
-        <div className="filter-item">
-          <span className="form-label">AI 质检</span>
-          <Select value={aiFilter} onChange={(v) => resetPage(setAiFilter)(String(v ?? ''))} optionList={AI_OPTIONS} style={{ width: 120 }} />
-        </div>
+        {web && (
+          <>
+            <div className="filter-item">
+              <span className="form-label">渠道</span>
+              <Select
+                showClear
+                placeholder="全部渠道"
+                value={channel === '' ? undefined : channel}
+                onChange={(v) => resetPage(setChannel)(v === undefined ? '' : Number(v))}
+                optionList={filters.channels.map((c) => ({ value: c, label: channelName(c) }))}
+                style={{ width: 130 }}
+              />
+            </div>
+            <div className="filter-item">
+              <span className="form-label">满意度</span>
+              <Select value={star} onChange={(v) => resetPage(setStar)(String(v ?? ''))} optionList={STAR_OPTIONS} style={{ width: 150 }} />
+            </div>
+            <div className="filter-item">
+              <span className="form-label">AI 质检</span>
+              <Select value={aiFilter} onChange={(v) => resetPage(setAiFilter)(String(v ?? ''))} optionList={AI_OPTIONS} style={{ width: 120 }} />
+            </div>
+          </>
+        )}
         <div className="filter-item" style={{ flex: 1, minWidth: 200 }}>
           <span className="form-label">关键词</span>
-          <Input prefix={<IconSearch />} placeholder="客户名、会话 ID、访客 ID" value={keyword} onChange={setKeyword} showClear />
+          <Input prefix={<IconSearch />} placeholder={web ? '客户名、会话 ID、访客 ID' : '群名'} value={keyword} onChange={setKeyword} showClear />
         </div>
-        <div className="filter-item" style={{ justifyContent: 'flex-end' }}>
-          <Checkbox checked={onlyAssessed} onChange={(e) => resetPage(setOnlyAssessed)(!!e.target.checked)} style={{ height: 32 }}>只看参与考核的客服</Checkbox>
-        </div>
+        {dept.kpiTemplate !== 'none' && (
+          <div className="filter-item" style={{ justifyContent: 'flex-end' }}>
+            <Checkbox checked={onlyAssessed} onChange={(e) => resetPage(setOnlyAssessed)(!!e.target.checked)} style={{ height: 32 }}>只看参与考核的客服</Checkbox>
+          </div>
+        )}
       </div>
 
       <div className="list-toolbar">
-        {data && (
+        {data && (web ? (
           <div className="footnote">
             共 {data.total} 个会话；客户评价 {data.summary.reviewed} 个
             {data.summary.reviewed ? `，平均 ${data.summary.avgStar} 星，差评 ${data.summary.bad} 个` : ''}；
             AI 已评 {data.summary.aiScored} 个{data.summary.aiScored ? `，平均 ${data.summary.aiAvg} 分` : ''}。点客户名复制，点行看聊天记录和评分。
           </div>
+        ) : (
+          <div className="footnote">共 {data.total} 个群问题。点群名复制，点行看 AI 的判断和聊天记录。</div>
+        ))}
+        {web && (
+          <div style={{ marginLeft: 'auto' }}>
+            {jobRunning
+              ? <BatchProgress job={job!} deptCode={dept.code} onCancelled={reloadJob} />
+              : <Button theme="solid" disabled={noProject || !data?.total} onClick={() => setBatchOpen(true)}>批量 AI 评分</Button>}
+          </div>
         )}
-        <div style={{ marginLeft: 'auto' }}>
-          {jobRunning
-            ? <BatchProgress job={job!} deptCode={dept.code} onCancelled={reloadJob} />
-            : <Button theme="solid" disabled={noProject || !data?.total} onClick={() => setBatchOpen(true)}>批量 AI 评分</Button>}
-        </div>
       </div>
 
       <div className="panel" style={{ padding: 0, overflow: 'hidden' }}>
@@ -379,7 +393,9 @@ const SessionsPage: React.FC<{ embedded?: boolean; fixedSource?: 'ss' | 'wg' }> 
           dataSource={data?.list || []}
           loading={loading}
           onRow={(r?: SessionItem) => ({ onClick: () => r && open(r), style: { cursor: 'pointer' } })}
-          empty={status && !status.lastSuccess ? '还没有同步过数据。平台启动 1 分钟后会自动同步本月的会话，也可以点右上角「同步数据」。' : '这个条件下没有会话'}
+          empty={!web
+            ? '这个条件下没有群问题。只列「设置 → 成员」里勾选的人处理的问题；还没勾人、或者群聊还没整理完，可以先到「群问题」里看。'
+            : status && !status.lastSuccess ? '还没有同步过数据。平台启动 1 分钟后会自动同步本月的会话，也可以点右上角「同步数据」。' : '这个条件下没有会话'}
           pagination={{
             currentPage: page,
             pageSize,

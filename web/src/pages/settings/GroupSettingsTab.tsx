@@ -356,7 +356,7 @@ const GroupSettingsTab: React.FC = () => {
         </div>
         <div className="panel-desc" style={{ marginBottom: 0 }}>
           群消息来自企业微信机器人，每 10 分钟自动同步；群聊停下 30 分钟后由 AI 整理成「群问题」，挂到处理人名下
-          {dept.webChat === false ? `（在「群问题」里看；处理人是在「设置 → 成员」里勾选的${dept.name}成员）。` : '（「会话记录」里按来源「对公群」查看）。'}
+          {dept.webChat === false ? `（在「会话记录」「群问题」里看；处理人是在「设置 → 成员」里勾选的${dept.name}成员）。` : '（「会话记录」里按来源「对公群」查看）。'}
           {dept.kpiTemplate === 'tech' && '技术支持部第二项（对公群）按群问题计分。'}
           {status && <> {dept.kpiTemplate === 'none' ? '本部门成员处理' : '计入考核'}的群问题 {status.sessionTotal} 个；最近同步 {lastOk ? fmtTime(lastOk.finishedAt) : '—'}；</>}
           {a?.configured === false ? '还没配群聊归档服务。' : a?.ok === false ? `归档服务连不上：${a.error}` : (a?.agents || []).map((g) => `采集端 ${g.name}${g.online ? '在线' : '离线'}`).join('、')}
