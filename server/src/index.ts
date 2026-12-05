@@ -25,6 +25,7 @@ import { groupRoutes } from './routes/group'
 import { issueRoutes } from './routes/issues'
 import { startGroupScheduler } from './group/sync'
 import { refreshAllIssueSessions } from './issues/sessions'
+import { cleanupOrphanIssues } from './issues/analyze'
 import { startNightlyScheduler } from './ai/service'
 import { startScheduler } from './sync/salesmartly-sync'
 
@@ -35,6 +36,8 @@ async function main(): Promise<void> {
   await ensureSchema()
   await seed()
   await migrateLegacySettings()
+  // 同时跑两份分析留下的重复群问题（2026-12-04 ~ 12-06）：启动时、还没开始分析前清掉
+  await cleanupOrphanIssues().catch((e) => console.error('[issues] 清理重复群问题失败', e))
   // 会话记录里的对公群 = AI 群问题：启动时对一遍（第一次升级时把已有的群问题写进去）
   void refreshAllIssueSessions()
 

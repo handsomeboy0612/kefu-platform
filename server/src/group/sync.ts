@@ -217,12 +217,14 @@ export class GroupBusyError extends Error {}
 export async function startGroupSync(dept: Department, begin: number, end: number, trigger: 'auto' | 'manual', by: string): Promise<number> {
   if (!dept.groupChat) throw new Error('本部门没有开对公群')
   if (running.has(dept.code)) throw new GroupBusyError('对公群正在同步，等这次跑完再试')
-  if (!isSectionConfigured('archive', await getDeptSetting(dept.code, 'archive'))) throw new Error('还没有配好群聊归档服务（设置 → 数据源与 AI）')
-  const projectId = await deptProjectId(dept)
-  if (!projectId) throw new Error('本部门还没有填 SaleSmartly 项目（群问题要挂到 SaleSmartly 成员名下）')
+  // 先占位再 await（和 startAnalyze 一样，免得两次几乎同时的调用都通过上面的检查）
   const progress: GroupProgress = { runId: 0, phase: 'rooms', done: 0, total: 0, startedAt: now() }
   running.set(dept.code, progress)
+  let projectId = ''
   try {
+    if (!isSectionConfigured('archive', await getDeptSetting(dept.code, 'archive'))) throw new Error('还没有配好群聊归档服务（设置 → 数据源与 AI）')
+    projectId = await deptProjectId(dept)
+    if (!projectId) throw new Error('本部门还没有填 SaleSmartly 项目（群问题要挂到 SaleSmartly 成员名下）')
     const res = await execute(
       `INSERT INTO sync_runs (project_id, source, \`trigger\`, triggered_by, range_begin, range_end, status, started_at)
        VALUES (?, 'wg', ?, ?, ?, ?, 'running', ?)`,

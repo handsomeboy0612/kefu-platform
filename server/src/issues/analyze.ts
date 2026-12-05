@@ -521,10 +521,8 @@ async function analyzeRoom(dept: Department, ai: AISettings, prompt: string, roo
 
 export class AnalyzeBusyError extends Error {}
 
-/** 分析一个部门 [from, to] 的对公群（后台跑）；from / to 是 YYYY-MM-DD，to 不会超过昨天 */
-export async function startAnalyze(dept: Department, from: string, to: string, by: string, force = false): Promise<AnalyzeProgress> {
-  if (!dept.groupChat) throw new Error('本部门没有开对公群')
-  if (running.has(dept.code)) throw new AnalyzeBusyError('正在分析，等这次跑完再试')
+/** 开始分析前的准备：AI 设置、提示词、要分析的群；顺带删掉现在不算的群以前分析出的问题 */
+async function prepareAnalyze(dept: Department, from: string, to: string): Promise<{ ai: AISettings; prompt: string; quietSec: number; names: Map<string, string>; rooms: Array<{ room_id: string }>; to: string }> {
   const ai = await getDeptSetting(dept.code, 'ai')
   if (!isSectionConfigured('ai', ai)) throw new Error('本部门还没有配好 AI 接口')
   const today = dayOf(now())
@@ -555,9 +553,66 @@ export async function startAnalyze(dept: Department, from: string, to: string, b
     await execute('DELETE FROM wg_issue_runs WHERE department_id = ? AND room_id IN (?)', [dept.id, ids])
   }
   if (stale.length) console.log(`[issues] ${dept.name} ${stale.length} 个群现在不算对公群，删掉了以前分析出的问题`)
-  const rooms = allRooms.filter((r) => !notCounted(r.room_id))
-  const p: AnalyzeProgress = { from, to, rooms: rooms.length, roomsDone: 0, calls: 0, failed: 0, startedAt: now(), by }
+  return { ai, prompt, quietSec, names, rooms: allRooms.filter((r) => !notCounted(r.room_id)), to }
+}
+
+/**
+ * 删掉不属于任何分析记录的群问题。正常情况下每个群问题都记在创建它的那天的分析记录（wg_issue_runs.created_issue_ids，applied = 1）里，
+ * 撤回时一起删；2026-12-04 16:35 ~ 12-06 同一部门两份分析同时跑（见 startAnalyze 的占位），互相覆盖分析记录，留下了一批重复 / 作废的群问题
+ * （渠道事业部 169 个、技术支持部 21 个）。启动时执行（这时还没开始分析），可重复执行；删完把会话记录里的群问题对一遍
+ */
+export async function cleanupOrphanIssues(): Promise<void> {
+  const res = await execute(
+    `DELETE i FROM wg_issues i
+     LEFT JOIN (SELECT DISTINCT j.iid FROM wg_issue_runs r,
+                  JSON_TABLE(COALESCE(r.created_issue_ids, JSON_ARRAY()), '$[*]' COLUMNS(iid BIGINT PATH '$')) j
+                WHERE r.applied = 1) k ON k.iid = i.id
+     WHERE k.iid IS NULL`
+  )
+  if (!res.affectedRows) return
+  console.log(`[issues] 删掉 ${res.affectedRows} 个不属于任何分析记录的群问题（同时跑两份分析留下的重复）`)
+  for (const dept of await listDepartments()) {
+    if (dept.groupChat) await refreshIssueSessions(dept).catch((e) => console.error('[issues] 群问题写进会话记录失败', e))
+  }
+}
+
+let autoBusy = false
+
+/**
+ * 自动：分析最近 3 天（含今天，聊完的群才分析）；第一次从本月 1 号开始（有群消息的第一天更晚就从那天；和第一次同步对公群一样，
+ * 新加的部门不会一上来把以前几个月都分析一遍，要更早的在「群问题」里手动重新分析）。对公群每次同步成功后调用
+ * （每个部门同步完都调一次，几个部门差不多同时同步完会同时调进来：同一时间只让一个跑，后来的直接跳过）
+ */
+export async function autoAnalyze(): Promise<void> {
+  if (autoBusy) return
+  autoBusy = true
+  try {
+    await autoAnalyzeOnce()
+  } finally {
+    autoBusy = false
+  }
+}
+
+
+/** 分析一个部门 [from, to] 的对公群（后台跑）；from / to 是 YYYY-MM-DD，to 不会超过昨天 */
+export async function startAnalyze(dept: Department, from: string, to: string, by: string, force = false): Promise<AnalyzeProgress> {
+  if (!dept.groupChat) throw new Error('本部门没有开对公群')
+  if (running.has(dept.code)) throw new AnalyzeBusyError('正在分析，等这次跑完再试')
+  // 先占位再干别的：下面准备工作有好几次 await，不先占位的话，两次几乎同时的调用（两个部门的群同步差不多同时结束、各触发一次
+  // 自动分析）都会通过上面的检查，同一个部门同时跑两份分析，互相撤回、重复写群问题（2026-12-04 ~ 12-06 出过，见 cleanupOrphanIssues）
+  const p: AnalyzeProgress = { from, to, rooms: 0, roomsDone: 0, calls: 0, failed: 0, startedAt: now(), by }
   running.set(dept.code, p)
+  let prep: Awaited<ReturnType<typeof prepareAnalyze>>
+  try {
+    prep = await prepareAnalyze(dept, from, to)
+  } catch (err) {
+    running.delete(dept.code)
+    throw err
+  }
+  const { ai, prompt, quietSec, names, rooms } = prep
+  to = prep.to
+  p.to = to
+  p.rooms = rooms.length
   void (async () => {
     const queue = rooms.map((r) => r.room_id)
     try {
@@ -586,11 +641,8 @@ export async function startAnalyze(dept: Department, from: string, to: string, b
   return p
 }
 
-/**
- * 自动：分析最近 3 天（含今天，聊完的群才分析）；第一次从本月 1 号开始（有群消息的第一天更晚就从那天；和第一次同步对公群一样，
- * 新加的部门不会一上来把以前几个月都分析一遍，要更早的在「群问题」里手动重新分析）。对公群每次同步成功后调用
- */
-export async function autoAnalyze(): Promise<void> {
+/** autoAnalyze 的一轮：每个开了对公群、配好 AI 的部门各开始一次分析（正在分析的跳过） */
+async function autoAnalyzeOnce(): Promise<void> {
   for (const dept of await listDepartments()) {
     if (!dept.groupChat || running.has(dept.code)) continue
     if (!isSectionConfigured('ai', await getDeptSetting(dept.code, 'ai'))) continue
