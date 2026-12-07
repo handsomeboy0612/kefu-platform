@@ -86,25 +86,28 @@ export async function dashboardRoutes(app: FastifyInstance): Promise<void> {
     if (!dept.webChat) {
       return { success: true, data: { group: dept.groupChat ? await groupBlock(dept, projectId, begin, end, onlyAssessed) : null, summary: null, daily: [], byMember: [], grades: [] } }
     }
+    // 在「绩效考核」里申诉剔除的评价（kpi_exemptions kind = bad_review）：和绩效同一口径，不算评价数、星级、好差评
     const from = `
       FROM ss_sessions s
       JOIN members m ON m.project_id = s.project_id AND m.sys_user_id = s.sys_user_id AND m.department_id = ?
       LEFT JOIN ai_scores sc ON sc.project_id = s.project_id AND sc.session_id = s.session_id AND sc.status = 'ok'
+      LEFT JOIN kpi_exemptions ex ON ex.project_id = s.project_id AND ex.session_id = s.session_id AND ex.kind = 'bad_review'
       WHERE s.project_id = ? AND s.source = 'ss' AND s.start_time BETWEEN ? AND ?${onlyAssessed ? ' AND m.participate = 1 AND m.active = 1' : ''}`
     const params = [dept.id, projectId, begin, end]
     const agg = `
       COUNT(*) sessions,
       SUM(s.user_msg_count > 0) spoke,
-      SUM(s.star_score > 0) reviewed,
-      SUM(s.star_score) star_sum,
-      SUM(s.star_score >= 4) good,
-      SUM(s.star_score = 3) mid,
-      SUM(s.star_score BETWEEN 1 AND 2) bad,
+      SUM(s.star_score > 0 AND ex.session_id IS NULL) reviewed,
+      SUM(IF(ex.session_id IS NULL, s.star_score, 0)) star_sum,
+      SUM(s.star_score >= 4 AND ex.session_id IS NULL) good,
+      SUM(s.star_score = 3 AND ex.session_id IS NULL) mid,
+      SUM(s.star_score BETWEEN 1 AND 2 AND ex.session_id IS NULL) bad,
+      SUM(s.star_score > 0 AND ex.session_id IS NOT NULL) exempted,
       COUNT(sc.session_id) ai_count,
       SUM(sc.total_score) ai_sum,
       SUM(sc.grade IN ('优秀', '良好')) ai_good`
 
-    type Agg = { sessions: number; spoke: number; reviewed: number; star_sum: number; good: number; mid: number; bad: number; ai_count: number; ai_sum: number; ai_good: number }
+    type Agg = { sessions: number; spoke: number; reviewed: number; star_sum: number; good: number; mid: number; bad: number; exempted: number; ai_count: number; ai_sum: number; ai_good: number }
     const shape = (a: Agg): Record<string, number | null> => {
       const reviewed = Number(a.reviewed || 0)
       const aiCount = Number(a.ai_count || 0)
@@ -116,6 +119,8 @@ export async function dashboardRoutes(app: FastifyInstance): Promise<void> {
         good: Number(a.good || 0),
         mid: Number(a.mid || 0),
         bad: Number(a.bad || 0),
+        /** 申诉剔除、不算的评价条数 */
+        exempted: Number(a.exempted || 0),
         aiCount,
         aiAvg: aiCount ? Math.round((Number(a.ai_sum || 0) / aiCount) * 10) / 10 : null,
         aiGoodRate: aiCount ? Math.round((Number(a.ai_good || 0) / aiCount) * 1000) / 10 : null

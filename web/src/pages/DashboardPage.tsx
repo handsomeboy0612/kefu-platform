@@ -15,6 +15,8 @@ interface Agg {
   good: number
   mid: number
   bad: number
+  /** 申诉剔除、不算的评价 */
+  exempted?: number
   aiCount: number
   aiAvg: number | null
   aiGoodRate: number | null
@@ -194,7 +196,7 @@ const DashboardPage: React.FC = () => {
             <StatTile label={data.group ? '在线咨询会话' : '会话'} value={s.sessions.toLocaleString('zh-CN')} sub={`客户说过话的 ${s.spoke.toLocaleString('zh-CN')} 个`} />
             <StatTile label="客户评价" value={s.avgStar == null ? '—' : `${s.avgStar.toFixed(2)} 星`} sub={`${s.reviewed} 个会话评价，评价率 ${s.spoke ? Math.round((s.reviewed / s.spoke) * 1000) / 10 : 0}%`} />
             <StatTile label="好评" value={s.good} sub={`4~5 星，占评价 ${s.reviewed ? Math.round((s.good / s.reviewed) * 1000) / 10 : 0}%`} />
-            <StatTile label="差评" value={s.bad} sub={`1~2 星；3 星中评 ${s.mid} 个`} />
+            <StatTile label="差评" value={s.bad} sub={`1~2 星；3 星中评 ${s.mid} 个${s.exempted ? `；已申诉剔除 ${s.exempted} 条不算` : ''}`} />
             <StatTile label="净口碑" value={net > 0 ? `+${net}` : net} sub="好评数 − 差评数" />
             <StatTile label="AI 质检均分" value={s.aiAvg == null ? '—' : s.aiAvg.toFixed(1)} sub={`已评 ${s.aiCount} 个${s.aiGoodRate != null ? `，优良率 ${s.aiGoodRate}%` : ''}`} />
           </div>
@@ -225,7 +227,10 @@ const DashboardPage: React.FC = () => {
               </div>
               <Legend items={[{ color: C_BAD, label: '差评' }, { color: C_GOOD, label: '好评' }]} />
               <DivergingBars rows={members.map((m) => ({ key: m.sysUserId, label: m.name, left: m.bad, right: m.good, muted: !m.participate }))} leftName="差评" rightName="好评" />
-              <div className="footnote">差评可以到「会话记录」里筛选满意度「差评」查看聊天记录；申诉核实后在「绩效考核」里剔除。</div>
+              <div className="footnote">
+                差评可以到「会话记录」里筛选满意度「差评」查看聊天记录；申诉核实后在「绩效考核」里剔除，剔除的评价这里和绩效都不再算
+                {s.exempted ? `（本时段已剔除 ${s.exempted} 条）` : ''}。
+              </div>
             </div>
             <div className="panel">
               <div className="panel-title">AI 质检评级分布</div>
