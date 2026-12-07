@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
-import { Button, DatePicker, RadioGroup, Radio, Select, Spin, Toast } from '@douyinfe/semi-ui'
+import { Button, DatePicker, Popconfirm, RadioGroup, Radio, Select, Spin, Toast } from '@douyinfe/semi-ui'
 import { api } from '../../api'
 import { useAuth } from '../../auth'
 import PageHeader from '../../components/PageHeader'
@@ -135,6 +135,21 @@ const KpiPage: React.FC = () => {
     }
   }
 
+  // 现在看的这份报表对应的快照（刚生成的也存了一份，按时段对上）
+  const snapId = report ? (viewing !== '' ? viewing : snapshots.find((s) => s.begin === report.begin && s.end === report.end)?.id) : undefined
+  const removeSnapshot = async (id: number): Promise<void> => {
+    if (!dept) return
+    try {
+      await api(`/api/kpi/snapshots/${id}`, { method: 'DELETE', query: { dept: dept.code } })
+      Toast.success('已删除这份报表')
+      setReport(null)
+      setViewing('')
+      loadSnapshots()
+    } catch (err) {
+      Toast.error((err as Error).message)
+    }
+  }
+
   // 改了剔除 / 人工录入后按报表原来的时段重算
   const recalc = (): void => { if (report) void calculate(report.begin, report.end) }
 
@@ -251,6 +266,15 @@ const KpiPage: React.FC = () => {
               {report.excluded.length ? `。没算进来的：${report.excluded.map((x) => `${x.name}（${x.reason}）`).join('、')}` : ''}
             </div>
             <Button style={{ marginLeft: 'auto' }} onClick={() => exportCsv(report, dept.name)}>导出 Excel（CSV）</Button>
+            {snapId && (
+              <Popconfirm
+                title="删除这份报表？"
+                content={`${day(report.begin)} ~ ${day(report.end)} 这份报表会从「历史报表」里删掉。人工录入、改分、剔除记录不会删，以后重新生成这个时段照样会用上。`}
+                onConfirm={() => void removeSnapshot(snapId)}
+              >
+                <Button type="danger">删除这份报表</Button>
+              </Popconfirm>
+            )}
           </div>
           {report.tickets?.error && (
             <div className="notice error" style={{ marginTop: 0 }}>

@@ -219,6 +219,22 @@ export async function kpiRoutes(app: FastifyInstance): Promise<void> {
     }
   })
 
+  /**
+   * 删掉一份报表（快照）。只删这份报表本身：人工录入（按月存）、主管改分（按时段存）、剔除记录都留着，
+   * 以后重新生成同一时段的报表照样会用上。只有本部门主管和总管理员能删（resolveDepartment 管）。
+   */
+  app.delete('/api/kpi/snapshots/:id', async (req) => {
+    const dept = await resolveDepartment(req, (req.query as { dept?: string }).dept)
+    const id = Number((req.params as { id: string }).id)
+    const [r] = await query<{ range_begin: number; range_end: number; created_by: string; created_at: number }>(
+      'SELECT range_begin, range_end, created_by, created_at FROM kpi_snapshots WHERE id = ? AND department_id = ?', [id, dept.id]
+    )
+    if (!r) throw new HttpError(404, '报表不存在')
+    await execute('DELETE FROM kpi_snapshots WHERE id = ? AND department_id = ?', [id, dept.id])
+    await audit(req, 'kpi_snapshot_delete', String(id), { begin: Number(r.range_begin), end: Number(r.range_end), createdBy: r.created_by, createdAt: Number(r.created_at) }, dept.id)
+    return { success: true }
+  })
+
   // ─── 回复率 / 差评明细和剔除 ───────────────────────
   /** 某客服时段内「客户说过话但人工没回」的会话（和回复率同口径） */
   app.get('/api/kpi/unreplied', async (req) => {
