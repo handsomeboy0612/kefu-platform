@@ -96,11 +96,20 @@ const TechTable: React.FC<{
               </>} />
             <div className="kpi-cell-sub">
               接待 {p.sessionCnt}（团队 {p.teamAvgCnt}）· {p.respNoData ? '没有回复记录' : `首响 ${fmtSec(p.avgResponseSec)} 均响 ${fmtSec(p.avgReplySec)}`} ·{' '}
-              <a className="copyable-name" onClick={() => onExempt?.({ kind: 'bad_review', sysUserId: r.sysUserId, name: r.name })}>
-                {p.avgStar < 0 ? '无评价' : `${p.avgStar} 星 ${p.scoredCnt} 条`}{p.usedStar != null && p.usedStar !== p.avgStar ? `（按 ${p.usedStar} 算）` : ''}
-              </a>{' '}·{' '}
-              <a className="copyable-name" onClick={() => onExempt?.({ kind: 'reply', sysUserId: r.sysUserId, name: r.name })}>回复率 {pct(p.replyRate)}</a>
+              {p.avgStar < 0 ? '无评价' : `${p.avgStar} 星 ${p.scoredCnt} 条`}{p.usedStar != null && p.usedStar !== p.avgStar ? `（按 ${p.usedStar} 算）` : ''}
+              {p.badReviewDeducted ? `（已剔除差评 ${p.badReviewDeducted} 条）` : ''} · 回复率 {pct(p.replyRate)}
               {p.aiAvgScore != null ? ` · AI ${p.aiAvgScore}（${p.aiScoredCount} 个）` : ''}
+              {onExempt && (
+                <div style={{ marginTop: 2 }}>
+                  <Tooltip content="看客户评价明细（低星在前），申诉核实的差评可以剔除，剔除后满意度重算">
+                    <a className="kpi-link" onClick={() => onExempt({ kind: 'bad_review', sysUserId: r.sysUserId, name: r.name })}>剔除差评</a>
+                  </Tooltip>
+                  {' · '}
+                  <Tooltip content="看客户说过话但人工没回的会话，复核后不该扣的可以剔除，剔除后回复率重算">
+                    <a className="kpi-link" onClick={() => onExempt({ kind: 'reply', sysUserId: r.sysUserId, name: r.name })}>剔除未回复</a>
+                  </Tooltip>
+                </div>
+              )}
             </div>
             <Items items={p.items} names={P1_NAMES} />
           </div>

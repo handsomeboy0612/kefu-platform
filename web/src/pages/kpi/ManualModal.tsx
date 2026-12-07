@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { Button, Input, InputNumber, Modal, Switch, Toast } from '@douyinfe/semi-ui'
+import { Button, Input, InputNumber, Modal, Radio, RadioGroup, Switch, Toast } from '@douyinfe/semi-ui'
 import { api } from '../../api'
 import type { ManualEntry } from './types'
 
@@ -48,24 +48,24 @@ const ManualModal: React.FC<{
     }
   }
 
-  const num = (k: keyof ManualEntry, label: string, hint: string): React.ReactNode => (
+  // 每一行：左边标题 + 说明（另起一行小字），右边输入固定宽度，不会被说明挤窄
+  const row = (label: string, hint: string, ctl: React.ReactNode): React.ReactNode => (
     <div className="manual-row">
-      <span>{label}<em>{hint}</em></span>
-      <InputNumber min={0} max={99} value={e[k] as number | undefined} onChange={(v) => set(k, v === '' ? undefined : Number(v))} style={{ width: 100 }} suffix="次" />
+      <div className="manual-label"><b>{label}</b>{hint && <em>{hint}</em>}</div>
+      <div className="manual-ctl">{ctl}</div>
     </div>
   )
-  const score = (k: keyof ManualEntry, label: string, hint: string, max: number): React.ReactNode => (
-    <div className="manual-row">
-      <span>{label}<em>{hint}</em></span>
-      <InputNumber min={0} max={max} step={0.5} value={e[k] as number | undefined} onChange={(v) => set(k, v === '' ? undefined : Number(v))} style={{ width: 100 }} suffix="分" />
-    </div>
+  const num = (k: keyof ManualEntry, label: string, hint: string): React.ReactNode => row(label, hint,
+    <InputNumber min={0} max={99} value={e[k] as number | undefined} onChange={(v) => set(k, v === '' ? undefined : Number(v))} style={{ width: 120 }} suffix="次" />
   )
-  const flag = (k: keyof ManualEntry, label: string, hint: string): React.ReactNode => (
-    <div className="manual-row">
-      <span>{label}<em>{hint}</em></span>
-      <Switch checked={!!e[k]} onChange={(v) => set(k, v || undefined)} />
-    </div>
+  const score = (k: keyof ManualEntry, label: string, hint: string, max: number): React.ReactNode => row(label, hint,
+    <InputNumber min={0} max={max} step={0.5} value={e[k] as number | undefined} onChange={(v) => set(k, v === '' ? undefined : Number(v))} style={{ width: 120 }} suffix="分" />
   )
+  const flag = (k: keyof ManualEntry, label: string, hint: string): React.ReactNode => row(label, hint,
+    <Switch checked={!!e[k]} onChange={(v) => set(k, v || undefined)} />
+  )
+  // 出勤与守纪按标准只有四档（满分是 10 时点选；规则里改过满分就手填）
+  const ATTEND = [{ v: 10, t: '全勤 10' }, { v: 7, t: '迟到早退 ≤3 次 7' }, { v: 3, t: '3 次以上或旷工 1 天 3' }, { v: 0, t: '旷工超 1 天 0' }]
 
   return (
     <Modal
@@ -84,10 +84,21 @@ const ManualModal: React.FC<{
       <div className="stack" style={{ gap: 16, paddingBottom: 8 }}>
         <div>
           <div className="manual-title">主管评分（{SV.attendanceMax + SV.collabMax} 分）</div>
-          {score('attendanceScore', '出勤与守纪', `按人事考勤：无迟到早退旷工 10；迟到早退 ≤3 次 7；3 次及以上或旷工 1 天 3；旷工超 1 天 0。不填按 ${SV.attendanceDefault} 分`, SV.attendanceMax)}
-          {score('collabScore', '协作与工作表现', `正常完成工作 ${SV.collabDefault} 分（不填按这个）；突出 7~10、有问题 0~5。8 分及以上或 4 分及以下要写事例；全组平均不超过 ${SV.collabAvgMax} 分`, SV.collabMax)}
-          <Input placeholder={needNote ? '必填：具体事例，写到日期和事件（月底在部门内公示）' : '评语（每月给每个人留一句，方便以后有异议时说明）'}
-            value={e.supervisorNote || ''} onChange={(v) => set('supervisorNote', v)} validateStatus={needNote && !e.supervisorNote?.trim() ? 'warning' : 'default'} />
+          {SV.attendanceMax === 10
+            ? (
+              <div className="manual-row manual-row-col">
+                <div className="manual-label"><b>出勤与守纪</b><em>按人事考勤记录选；不选按 {SV.attendanceDefault} 分</em></div>
+                <RadioGroup type="button" value={e.attendanceScore} onChange={(ev) => set('attendanceScore', Number(ev.target.value))}>
+                  {ATTEND.map((o) => <Radio key={o.v} value={o.v}>{o.t}</Radio>)}
+                </RadioGroup>
+              </div>
+            )
+            : score('attendanceScore', '出勤与守纪', `按人事考勤；0 ~ ${SV.attendanceMax} 分，不填按 ${SV.attendanceDefault} 分`, SV.attendanceMax)}
+          {score('collabScore', '协作与工作表现', `正常完成工作 ${SV.collabDefault} 分（不填按这个）；突出 7~10，有问题 0~5；8 分及以上或 4 分及以下要在评语里写事例；全组平均不超过 ${SV.collabAvgMax} 分`, SV.collabMax)}
+          <div style={{ padding: '8px 0' }}>
+            <Input placeholder={needNote ? '必填：具体事例，写到日期和事件（月底在部门内公示）' : '评语（每月给每个人留一句，方便以后有异议时说明）'}
+              value={e.supervisorNote || ''} onChange={(v) => set('supervisorNote', v)} validateStatus={needNote && !e.supervisorNote?.trim() ? 'warning' : 'default'} />
+          </div>
           {flag('starNominated', '提名卓越之星', `门槛：总分 ≥ 90、三大项各 ≥ 80、协作 ≥ ${ST.collabMin}、当月没有有效投诉和违规；提名要写明工作态度和事例，报 CEO 确认`)}
         </div>
         <div>

@@ -1170,8 +1170,17 @@ a.app-nav-item { text-decoration: none; }
 .kpi-items .na { color: var(--app-text-3); }
 .kpi-items .na b { color: var(--app-text-3); font-weight: 400; }
 .manual-title { font-weight: 600; color: var(--app-blue); margin-bottom: 6px; }
-.manual-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--app-border-1); font-size: 13px; }
+.manual-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 8px 0; border-bottom: 1px solid var(--app-border-1); font-size: 13px; }
 .manual-row em { font-style: normal; color: var(--app-text-3); font-size: 12px; margin-left: 8px; }
+/* 录入弹窗：标题 + 说明在左（说明另起一行），输入固定宽度在右，不被说明挤窄 */
+.manual-label { flex: 1; min-width: 0; line-height: 1.5; }
+.manual-label b { font-weight: 500; color: var(--app-text-1); }
+.manual-label em { display: block; margin: 2px 0 0; }
+.manual-ctl { flex: none; }
+.manual-row-col { flex-direction: column; align-items: stretch; gap: 8px; }
+/* 绩效表格里能点的操作（剔除差评 / 未回复） */
+.kpi-link { color: var(--app-blue); cursor: pointer; white-space: nowrap; }
+.kpi-link:hover { text-decoration: underline; text-underline-offset: 3px; }
 
 /* ─── 考核规则编辑 ─────────────────────────────── */
 .rule-fields { display: flex; flex-direction: column; }
