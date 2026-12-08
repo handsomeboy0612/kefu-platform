@@ -11,7 +11,7 @@ import TechTable from './TechTable'
 import ExemptModal, { type ExemptTarget } from './ExemptModal'
 import ManualModal from './ManualModal'
 import AdjustModal from './AdjustModal'
-import { pct, type AdjustField, type CsResult, type KpiReport, type ManualEntry, type TechResult } from './types'
+import { pct, weighted, type AdjustField, type CsResult, type KpiReport, type ManualEntry, type TechResult } from './types'
 
 interface SnapshotMeta { id: number; begin: number; end: number; createdBy: string; createdAt: number; count: number }
 interface Coverage { total: number; scored: number; eligible: number }
@@ -54,15 +54,15 @@ function exportCsv(report: KpiReport, deptName: string): void {
         return [a ? a.system : sys ?? '不计', a ? a.score : '', a ? `${a.reason}（${a.by} ${fmtTime(a.at).slice(0, 16)}）` : '']
       }
       head = ['排名', '客服', '班次',
-        '第一项原分', '第一项调整分', '第一项调整理由', '第一项权重', '接待量', '星级均分', '回复率', 'AI均分',
-        '第二项原分', '第二项调整分', '第二项调整理由', '第二项权重', '群问题数', '闭环率',
-        '第三项原分', '第三项调整分', '第三项调整理由', '第三项权重', '已关工单', 'SLA达成', '一次通过',
+        '第一项原分', '第一项调整分', '第一项调整理由', '第一项权重', '第一项计入总分', '接待量', '星级均分', '回复率', 'AI均分',
+        '第二项原分', '第二项调整分', '第二项调整理由', '第二项权重', '第二项计入总分', '群问题数', '闭环率',
+        '第三项原分', '第三项调整分', '第三项调整理由', '第三项权重', '第三项计入总分', '已关工单', 'SLA达成', '一次通过',
         '出勤与守纪', '协作与工作表现', '主管评分原分', '主管评分调整分', '主管评分调整理由', '主管评语',
         '总KPI原分', '总KPI调整分', '总KPI调整理由', '总KPI（最终）', '绩效工资系数', '卓越之星']
       rows = (report.results as TechResult[]).map((r, i) => [i + 1, r.name, r.shiftLabel,
-        ...adj(r, 'p1', r.system?.p1 ?? r.p1Used), `${r.weights?.p1 ?? ''}%`, r.p1?.sessionCnt ?? 0, r.p1 && r.p1.avgStar >= 0 ? r.p1.avgStar : '', r.p1 ? pct(r.p1.replyRate) : '', r.p1?.aiAvgScore ?? '',
-        ...adj(r, 'p2', r.system?.p2 ?? r.p2Used), `${r.weights?.p2 ?? ''}%`, r.p2?.threadCnt ?? 0, r.p2?.closureRate == null ? '' : `${r.p2.closureRate}%`,
-        ...adj(r, 'p3', r.system ? r.system.p3 : r.p3Used), `${r.weights?.p3 ?? 0}%`, r.p3?.ticketCnt ?? 0, r.p3?.slaTotal ? `${r.p3.slaMet}/${r.p3.slaTotal}` : '', r.p3?.submitCnt ? `${r.p3.passCnt}/${r.p3.submitCnt}` : '',
+        ...adj(r, 'p1', r.system?.p1 ?? r.p1Used), `${r.weights?.p1 ?? ''}%`, weighted(r.p1Used, r.weights?.p1) ?? '', r.p1?.sessionCnt ?? 0, r.p1 && r.p1.avgStar >= 0 ? r.p1.avgStar : '', r.p1 ? pct(r.p1.replyRate) : '', r.p1?.aiAvgScore ?? '',
+        ...adj(r, 'p2', r.system?.p2 ?? r.p2Used), `${r.weights?.p2 ?? ''}%`, weighted(r.p2Used, r.weights?.p2) ?? '', r.p2?.threadCnt ?? 0, r.p2?.closureRate == null ? '' : `${r.p2.closureRate}%`,
+        ...adj(r, 'p3', r.system ? r.system.p3 : r.p3Used), `${r.weights?.p3 ?? 0}%`, r.weights?.p3 ? weighted(r.p3Used, r.weights.p3) ?? '' : '不计', r.p3?.ticketCnt ?? 0, r.p3?.slaTotal ? `${r.p3.slaMet}/${r.p3.slaTotal}` : '', r.p3?.submitCnt ? `${r.p3.passCnt}/${r.p3.submitCnt}` : '',
         r.attendanceScore ?? '', r.collabScore ?? '', ...adj(r, 'supervisor', r.system?.supervisor ?? r.supervisorScore), r.supervisorNote,
         ...adj(r, 'total', r.system?.total ?? r.finalScore), r.finalScore, r.coeff == null ? '' : `${r.coeff}%`,
         r.star ? '是' : r.starEligible ? '可提名' : ''])

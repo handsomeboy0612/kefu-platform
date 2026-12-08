@@ -146,6 +146,13 @@ export interface KpiReport {
   createdBy: string
 }
 
+/** 大项分 × 这个人的权重 = 计入总 KPI 的分（保留两位，方便和总分对账） */
+export const weighted = (score: number | null | undefined, w: number | undefined): number | null =>
+  score == null || w == null ? null : Math.round(score * w) / 100
+
+/** 两位小数，去掉末尾的 0（32.20 → 32.2，16.00 → 16） */
+export const fmt2 = (n: number): string => String(Math.round(n * 100) / 100)
+
 export const fmtSec = (s: number | null | undefined): string => {
   if (s == null) return '—'
   if (s < 60) return `${s}秒`
