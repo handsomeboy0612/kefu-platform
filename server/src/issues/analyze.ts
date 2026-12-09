@@ -9,6 +9,7 @@
  * 失败（AI 报错、校验两次不过）：这个群当天没有 AI 结果（不算分），不影响同步；同样的输入失败 3 次后不再自动重试，可以在「群问题」里重新分析。
  */
 import { createHash } from 'crypto'
+import { findQuoted, parseQuote } from '../group/quote'
 import { execute, now, query, transaction } from '../db'
 import { listDepartments, type Department } from '../auth'
 import { getDeptSetting, isSectionConfigured, type AISettings } from '../settings'
@@ -31,6 +32,8 @@ interface Msg {
   content: string
   at_list: unknown
   refer_id: string
+  /** 内容带企业微信引用前缀（zh / en），没有是空 */
+  quote_kind?: string
   send_time: number
 }
 
@@ -115,7 +118,7 @@ const norm = (s: string): string => (s || '').replace(/\s+/g, '').toLowerCase()
 async function dayMessages(roomId: string, day: string): Promise<Msg[]> {
   const b = dayStart(day)
   return query<Msg>(
-    'SELECT msg_id, room_id, sender_id, sender_name, is_staff, is_self, content, at_list, refer_id, send_time FROM wg_messages WHERE room_id = ? AND send_time >= ? AND send_time < ? ORDER BY send_time, msg_id',
+    'SELECT msg_id, room_id, sender_id, sender_name, is_staff, is_self, content, at_list, refer_id, quote_kind, send_time FROM wg_messages WHERE room_id = ? AND send_time >= ? AND send_time < ? ORDER BY send_time, msg_id',
     [roomId, b, b + 86400]
   )
 }
@@ -123,7 +126,7 @@ async function dayMessages(roomId: string, day: string): Promise<Msg[]> {
 async function messagesByIds(ids: string[]): Promise<Msg[]> {
   if (!ids.length) return []
   return query<Msg>(
-    'SELECT msg_id, room_id, sender_id, sender_name, is_staff, is_self, content, at_list, refer_id, send_time FROM wg_messages WHERE msg_id IN (?) ORDER BY send_time, msg_id',
+    'SELECT msg_id, room_id, sender_id, sender_name, is_staff, is_self, content, at_list, refer_id, quote_kind, send_time FROM wg_messages WHERE msg_id IN (?) ORDER BY send_time, msg_id',
     [ids]
   )
 }
@@ -142,12 +145,25 @@ async function carriedIssues(deptId: number, roomId: string, day: string): Promi
 
 const staffName = (m: Msg, nicks: Map<string, string>): string => nicks.get(m.sender_id) || m.sender_name || m.sender_id
 
-function line(m: Msg, nicks: Map<string, string>): string {
+/**
+ * 一条消息给 AI 看的样子。机器人给了被引用消息编号的写「↪引用 m:编号」；没给编号、但内容带企业微信引用前缀的，
+ * 拆出被引用的原话和回复：能在之前的消息里找到原消息就写编号，找不到就写「↪引用「原话」」，内容只留回复部分。
+ */
+function line(m: Msg, nicks: Map<string, string>, before: Msg[] = []): string {
   const who = m.is_self ? '机器人' : m.is_staff ? `员工·${staffName(m, nicks)}` : `客户·${m.sender_name || m.sender_id}`
   const ats = json<Array<{ user_id: string; nickname: string }>>(m.at_list, []).filter((a) => a.user_id)
   const atText = ats.length ? ` @${ats.map((a) => nicks.get(a.user_id) || a.nickname || a.user_id).join(' @')}` : ''
-  const refer = m.refer_id ? ` ↪引用 m:${m.refer_id}` : ''
-  return `[m:${m.msg_id}] ${hm(m.send_time)} ${who}${atText}${refer}：${(m.content || '').replace(/\s+/g, ' ').slice(0, 800)}`
+  let refer = m.refer_id ? ` ↪引用 m:${m.refer_id}` : ''
+  let content = m.content || ''
+  const q = parseQuote(content)
+  if (q.kind) {
+    content = q.reply
+    if (!refer) {
+      const hit = findQuoted(q, before)
+      refer = hit ? ` ↪引用 m:${hit}` : q.quoted ? ` ↪引用「${(q.quotedSender ? `${q.quotedSender}：` : '') + q.quoted.replace(/\s+/g, ' ').slice(0, 60)}」` : ' ↪引用'
+    }
+  }
+  return `[m:${m.msg_id}] ${hm(m.send_time)} ${who}${atText}${refer}：${content.replace(/\s+/g, ' ').slice(0, 800)}`
 }
 
 interface Built {
@@ -181,14 +197,20 @@ async function buildInput(deptId: number, roomId: string, roomName: string, day:
     `## 日期：${day}（北京时间）`,
     `## 这个群的员工（我方人员，handler_id / helper_ids 只能从这里选）\n${staffList || '（无）'}`,
     carried.length ? `## 往前带的旧问题（今天的消息如果是接着问 / 复发，ref 填旧问题编号）\n${oldParts.join('\n\n')}` : '## 往前带的旧问题：无',
-    `## 今天的消息（只能用这里的消息编号）\n${msgs.map((m) => line(m, nicks)).join('\n')}`
+    `## 今天的消息（只能用这里的消息编号）\n${msgs.map((m, i) => line(m, nicks, msgs.slice(0, i))).join('\n')}`
   ].join('\n\n')
   const msgHash = sha(msgs.map((m) => `${m.msg_id}|${m.send_time}|${m.sender_id}|${m.content}`).join('\n'), staffList)
   return { text, msgs, carried, staffIds, msgHash }
 }
 
-/** 校验 AI 输出（方案第 5 节），返回问题列表或错误说明 */
-function validate(raw: unknown, b: Built): { issues: AiIssue[] } | { error: string } {
+/** 程序校验发现的「消息分配」问题：今天的消息既没分进问题也没放进无关消息（漏分）；无关消息里的编号不是今天的消息（越界） */
+export interface AssignCheck { unassigned: string[]; badOther: string[] }
+
+/**
+ * 校验 AI 输出（方案第 5 节），返回问题列表或错误说明。
+ * 问题里的消息编号越界、处理人 / 依据对不上等直接报错重跑；「每条消息都要分配」单独返回（AssignCheck），由 analyze 决定重跑还是补齐。
+ */
+export function validate(raw: unknown, b: Pick<Built, 'msgs' | 'carried' | 'staffIds'>): ({ issues: AiIssue[] } & AssignCheck) | { error: string } {
   const o = raw as { issues?: unknown; other_message_ids?: unknown }
   if (!o || !Array.isArray(o.issues)) return { error: '没有 issues 数组' }
   const byId = new Map(b.msgs.map((m) => [m.msg_id, m]))
@@ -277,15 +299,36 @@ function validate(raw: unknown, b: Built): { issues: AiIssue[] } | { error: stri
       feedback: fb
     })
   }
-  return { issues: out }
+  // 每条今天的消息都要分配：要么在某个问题里，要么在 other_message_ids 里
+  const other = new Set<string>()
+  const badOther: string[] = []
+  for (const v of Array.isArray(o.other_message_ids) ? o.other_message_ids : []) {
+    const id = String(v ?? '').trim().replace(/^m:/i, '')
+    if (!id) continue
+    if (byId.has(id)) other.add(id)
+    else badOther.push(id)
+  }
+  const unassigned = b.msgs.map((m) => m.msg_id).filter((id) => !used.has(id) && !other.has(id))
+  return { issues: out, unassigned, badOther }
 }
 
-/** 调 AI + 校验；校验不过带着错误重试一次 */
-async function analyze(ai: AISettings, b: Built, prompt: string): Promise<{ issues: AiIssue[]; model: string; tokensIn: number; tokensOut: number }> {
+/** 一次分析的校验记录：第一次输出漏分 / 越界几条，最后一次几条，程序补进无关消息几条（存在 wg_issue_runs.check_info） */
+export interface CheckInfo { attempts: number; firstUnassigned: number; firstBadOther: number; finalUnassigned: number; finalBadOther: number; fixed: number }
+
+/**
+ * 调 AI + 校验；校验不过带着错误重试一次。
+ * 消息没分配完 / 无关消息编号越界的也带着具体编号重跑；重跑后还有漏的，漏的消息由程序当作无关消息补齐（不编造问题），
+ * 不让整个群这一天失败，补了几条记在校验记录里。
+ */
+async function analyze(ai: AISettings, b: Built, prompt: string): Promise<{ issues: AiIssue[]; model: string; tokensIn: number; tokensOut: number; check: CheckInfo }> {
   let feedback = ''
   let tokensIn = 0
   let tokensOut = 0
+  const check: CheckInfo = { attempts: 0, firstUnassigned: 0, firstBadOther: 0, finalUnassigned: 0, finalBadOther: 0, fixed: 0 }
+  let firstSeen = false
+  let fallback: { issues: AiIssue[]; model: string; unassigned: number; badOther: number } | null = null
   for (let attempt = 0; attempt < 2; attempt++) {
+    check.attempts = attempt + 1
     const user = feedback ? `${b.text}\n\n## 上一次的输出没通过检查：${feedback}\n请改正后重新输出完整 JSON。` : b.text
     let r
     for (let net = 0; ; net++) {
@@ -312,8 +355,27 @@ async function analyze(ai: AISettings, b: Built, prompt: string): Promise<{ issu
       continue
     }
     const v = validate(parsed, b)
-    if ('issues' in v) return { issues: v.issues, model: r.model, tokensIn, tokensOut }
-    feedback = v.error
+    if ('error' in v) { feedback = v.error; continue }
+    if (!firstSeen) {
+      firstSeen = true
+      check.firstUnassigned = v.unassigned.length
+      check.firstBadOther = v.badOther.length
+    }
+    check.finalUnassigned = v.unassigned.length
+    check.finalBadOther = v.badOther.length
+    if (!v.unassigned.length && !v.badOther.length) return { issues: v.issues, model: r.model, tokensIn, tokensOut, check }
+    fallback = { issues: v.issues, model: r.model, unassigned: v.unassigned.length, badOther: v.badOther.length }
+    const parts: string[] = []
+    if (v.unassigned.length) parts.push(`今天有 ${v.unassigned.length} 条消息既没分进任何问题、也没放进 other_message_ids：${v.unassigned.slice(0, 40).join('、')}；每条今天的消息都必须二选一`)
+    if (v.badOther.length) parts.push(`other_message_ids 里这些编号不是今天的消息：${v.badOther.slice(0, 20).join('、')}`)
+    feedback = parts.join('；')
+  }
+  if (fallback) {
+    // 重跑后还有漏的：漏的当作无关消息（不进任何问题），越界的无关消息编号丢掉
+    check.finalUnassigned = fallback.unassigned
+    check.finalBadOther = fallback.badOther
+    check.fixed = fallback.unassigned
+    return { issues: fallback.issues, model: fallback.model, tokensIn, tokensOut, check }
   }
   throw new Error(`AI 输出两次都没通过检查：${feedback}`)
 }
@@ -473,6 +535,7 @@ async function analyzeRoom(dept: Department, ai: AISettings, prompt: string, roo
     let tin = 0
     let tout = 0
     let error: string | null = null
+    let check: CheckInfo | null = null
     if (!force && run && run.chain_hash === chain && run.status === 'ok' && run.output) {
       issues = json<AiIssue[]>(run.output, [])
     } else if (!force && run && run.chain_hash === chain && run.status === 'failed' && run.attempts >= 3) {
@@ -485,6 +548,7 @@ async function analyzeRoom(dept: Department, ai: AISettings, prompt: string, roo
         model = r.model
         tin = r.tokensIn
         tout = r.tokensOut
+        check = r.check
       } catch (err) {
         if (err instanceof AIConfigError) throw err
         error = (err as Error).message
@@ -494,13 +558,13 @@ async function analyzeRoom(dept: Department, ai: AISettings, prompt: string, roo
       const { created, prev } = await applyDay(dept, roomId, roomName, day, issues, b)
       const outHash = sha(JSON.stringify(issues))
       await execute(
-        `INSERT INTO wg_issue_runs (department_id, room_id, day, chain_hash, out_hash, status, error, output, applied, created_issue_ids, prev_states, model, tokens_in, tokens_out, attempts, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'ok', NULL, CAST(? AS JSON), 1, CAST(? AS JSON), CAST(? AS JSON), ?, ?, ?, 1, ?)
+        `INSERT INTO wg_issue_runs (department_id, room_id, day, chain_hash, out_hash, status, error, output, applied, created_issue_ids, prev_states, model, tokens_in, tokens_out, attempts, check_info, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'ok', NULL, CAST(? AS JSON), 1, CAST(? AS JSON), CAST(? AS JSON), ?, ?, ?, 1, CAST(? AS JSON), ?)
          ON DUPLICATE KEY UPDATE chain_hash = VALUES(chain_hash), out_hash = VALUES(out_hash), status = 'ok', error = NULL, output = VALUES(output), applied = 1,
            created_issue_ids = VALUES(created_issue_ids), prev_states = VALUES(prev_states), model = VALUES(model),
            tokens_in = IF(VALUES(tokens_in) > 0, VALUES(tokens_in), tokens_in), tokens_out = IF(VALUES(tokens_out) > 0, VALUES(tokens_out), tokens_out),
-           attempts = 1, updated_at = VALUES(updated_at)`,
-        [dept.id, roomId, day, chain, outHash, JSON.stringify(issues), JSON.stringify(created), JSON.stringify(prev), model.slice(0, 64), tin, tout, now()]
+           attempts = 1, check_info = IF(VALUES(check_info) IS NULL, check_info, VALUES(check_info)), updated_at = VALUES(updated_at)`,
+        [dept.id, roomId, day, chain, outHash, JSON.stringify(issues), JSON.stringify(created), JSON.stringify(prev), model.slice(0, 64), tin, tout, check ? JSON.stringify(check) : null, now()]
       )
       prevChain = chain
       prevOut = outHash

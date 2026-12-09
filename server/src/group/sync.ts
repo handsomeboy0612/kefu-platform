@@ -14,7 +14,11 @@ import {
   type ArchiveGap, type ArchiveMessage
 } from '../services/archive'
 import { describeFetchError } from '../services/salesmartly'
-import { getGroupConfig, roomCounted } from './config'
+import { getGroupConfig, roomCounted, type GroupConfig } from './config'
+import { quoteKind } from './quote'
+import { autoReconcile } from './reconcile'
+import type { ArchiveSettings } from '../settings'
+import type { ArchiveGroup } from '../services/archive'
 import { autoAnalyze } from '../issues/analyze'
 import { refreshIssueSessions } from '../issues/sessions'
 
@@ -72,6 +76,45 @@ export interface GroupProgress { runId: number; phase: 'rooms' | 'messages' | 's
 const running = new Map<string, GroupProgress>()
 export const groupProgress = (deptCode: string): GroupProgress | null => running.get(deptCode) ?? null
 
+/**
+ * 本部门算哪些群：手动勾的；或按群名关键词 / 排除关键词，再去掉全是员工的内部群（成员快照还没到的群先算上，宁多勿漏）。
+ * 同步和每天对账共用。tick 每看完一个群调一次（进度用）。
+ */
+export async function pickRooms(cfg: ArchiveSettings, gc: GroupConfig, groups: ArchiveGroup[], tick?: (total: number) => void): Promise<Map<string, string>> {
+  const rooms = new Map<string, string>()
+  if (gc.roomFilterMode === 'manual') {
+    const chosen = new Set(gc.selectedRooms)
+    for (const g of groups) if (chosen.has(g.room_id)) rooms.set(g.room_id, g.room_name)
+    return rooms
+  }
+  const cands = groups.filter((g) => roomCounted(gc, g.room_id, g.room_name))
+  for (const g of cands) {
+    try {
+      const ms = await fetchGroupMembers(cfg, g.room_id)
+      if (ms.length && ms.every((m) => m.is_staff === 1)) { tick?.(cands.length); continue }
+    } catch { /* 拉不到成员就先算上 */ }
+    rooms.set(g.room_id, g.room_name)
+    tick?.(cands.length)
+  }
+  return rooms
+}
+
+/** 原始群消息存进 wg_messages（按消息编号去重，重复存只更新内容）；顺带标出带引用前缀的消息 */
+export async function saveMessages(list: ArchiveMessage[]): Promise<void> {
+  for (let i = 0; i < list.length; i += 500) {
+    const batch = list.slice(i, i + 500)
+    await execute(
+      `INSERT INTO wg_messages (msg_id, room_id, sender_id, sender_name, is_staff, is_self, msg_type, content, at_list, refer_id, quote_kind, send_time)
+       VALUES ?
+       ON DUPLICATE KEY UPDATE sender_name = VALUES(sender_name), is_staff = VALUES(is_staff), content = VALUES(content),
+         at_list = VALUES(at_list), refer_id = VALUES(refer_id), quote_kind = VALUES(quote_kind)`,
+      [batch.map((m) => [m.msg_id.slice(0, 128), m.room_id.slice(0, 128), (m.sender_id || '').slice(0, 128), (m.sender_name || '').slice(0, 128),
+        m.is_staff ? 1 : 0, m.is_self ? 1 : 0, m.msg_type || 0, m.content || '', JSON.stringify(m.at_list || []), (m.refer_id || '').slice(0, 128),
+        quoteKind(m.content || ''), m.send_time])]
+    )
+  }
+}
+
 /** 同步一个部门的对公群（[begin, end] 里的群消息） */
 async function doSync(dept: Department, projectId: string, begin: number, end: number, progress: GroupProgress): Promise<GroupSyncResult> {
   const cfg = await getDeptSetting(dept.code, 'archive')
@@ -81,24 +124,7 @@ async function doSync(dept: Department, projectId: string, begin: number, end: n
   // ① 哪些群算
   progress.phase = 'rooms'
   const groups = await fetchGroups(cfg)
-  const rooms = new Map<string, string>()
-  if (gc.roomFilterMode === 'manual') {
-    const chosen = new Set(gc.selectedRooms)
-    for (const g of groups) if (chosen.has(g.room_id)) rooms.set(g.room_id, g.room_name)
-  } else {
-    // 群名关键词、排除关键词（渠道合作群等）
-    const cands = groups.filter((g) => roomCounted(gc, g.room_id, g.room_name))
-    progress.total = cands.length
-    for (const g of cands) {
-      // 全是员工的内部群（告警群等）不算；成员快照还没到的群先算上，宁多勿漏
-      try {
-        const ms = await fetchGroupMembers(cfg, g.room_id)
-        if (ms.length && ms.every((m) => m.is_staff === 1)) { progress.done++; continue }
-      } catch { /* 拉不到成员就先算上 */ }
-      rooms.set(g.room_id, g.room_name)
-      progress.done++
-    }
-  }
+  const rooms = await pickRooms(cfg, gc, groups, (total) => { progress.total = total; progress.done++ })
 
   // ② 拉消息
   progress.phase = 'messages'
@@ -115,18 +141,7 @@ async function doSync(dept: Department, projectId: string, begin: number, end: n
 
   // ②-b 原始消息存下来（AI 整理群问题用）
   progress.phase = 'save'
-  const keep = [...byRoom.values()].flat()
-  for (let i = 0; i < keep.length; i += 500) {
-    const batch = keep.slice(i, i + 500)
-    await execute(
-      `INSERT INTO wg_messages (msg_id, room_id, sender_id, sender_name, is_staff, is_self, msg_type, content, at_list, refer_id, send_time)
-       VALUES ?
-       ON DUPLICATE KEY UPDATE sender_name = VALUES(sender_name), is_staff = VALUES(is_staff), content = VALUES(content),
-         at_list = VALUES(at_list), refer_id = VALUES(refer_id)`,
-      [batch.map((m) => [m.msg_id.slice(0, 128), m.room_id.slice(0, 128), (m.sender_id || '').slice(0, 128), (m.sender_name || '').slice(0, 128),
-        m.is_staff ? 1 : 0, m.is_self ? 1 : 0, m.msg_type || 0, m.content || '', JSON.stringify(m.at_list || []), (m.refer_id || '').slice(0, 128), m.send_time])]
-    )
-  }
+  await saveMessages([...byRoom.values()].flat())
 
   // ③ 员工挂靠：群昵称优先；手动指定的不覆盖
   const members = await query<{ sys_user_id: number; nickname: string; department_id: number | null; participate: number; active: number }>(
@@ -283,9 +298,13 @@ async function autoOnce(): Promise<void> {
   }
 }
 
-/** 每 10 分钟同步一次对公群（启动 2 分钟后第一轮），同步完自动分析 */
+/** 每 10 分钟同步一次对公群（启动 2 分钟后第一轮），同步完自动分析；每天凌晨 1 点后第一轮顺带对账前 7 天 */
 export function startGroupScheduler(): void {
-  const tick = (): void => { autoOnce().catch((e) => console.error('[group] 自动同步出错', e)) }
+  const tick = (): void => {
+    autoOnce()
+      .then(() => autoReconcile())
+      .catch((e) => console.error('[group] 自动同步 / 对账出错', e))
+  }
   setTimeout(tick, 2 * 60 * 1000)
   setInterval(tick, AUTO_INTERVAL_MS)
 }

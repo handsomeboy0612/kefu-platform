@@ -427,6 +427,47 @@ const SCHEMA: string[] = [
     created_by     VARCHAR(64)  NOT NULL DEFAULT '',
     created_at     BIGINT       NOT NULL,
     KEY idx_issue (department_id, room_id, anchor_msg_id)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+  // 每天对账：归档服务的群消息条数 和 平台入库条数按部门按天核对（漏的当场补存）；采集中断按归档服务的存活打点算
+  `CREATE TABLE IF NOT EXISTS wg_reconcile (
+    department_id  INT UNSIGNED NOT NULL,
+    day            CHAR(10)     NOT NULL,
+    rooms          INT          NOT NULL DEFAULT 0,      -- 本部门算的群（有消息的）
+    archive_cnt    INT          NOT NULL DEFAULT 0,      -- 归档服务里这些群这天的消息
+    platform_cnt   INT          NOT NULL DEFAULT 0,      -- 核对时平台里已经有的
+    missing_cnt    INT          NOT NULL DEFAULT 0,      -- 核对时平台缺的（当场补存）
+    missing_after  INT          NOT NULL DEFAULT 0,      -- 补存后还缺的（应该是 0）
+    skipped_cnt    INT          NOT NULL DEFAULT 0,      -- 按群筛选不收的群（内部群、别的部门的群）的消息
+    gap_sec        INT          NOT NULL DEFAULT 0,      -- 机器人采集中断的时长
+    detail         JSON         NULL,                    -- 缺的按群、中断区间
+    checked_at     BIGINT       NOT NULL,
+    PRIMARY KEY (department_id, day)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+  // 群问题切分抽查：一次随机抽一批问题，逐个标「切分对 / 不对」，算准确率
+  `CREATE TABLE IF NOT EXISTS wg_issue_samples (
+    id             BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    department_id  INT UNSIGNED NOT NULL,
+    day_from       CHAR(10)     NOT NULL,
+    day_to         CHAR(10)     NOT NULL,
+    size           INT          NOT NULL,
+    created_by     VARCHAR(64)  NOT NULL DEFAULT '',
+    created_at     BIGINT       NOT NULL,
+    KEY idx_dept (department_id, created_at)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  `CREATE TABLE IF NOT EXISTS wg_issue_sample_items (
+    sample_id      BIGINT UNSIGNED NOT NULL,
+    seq            INT          NOT NULL,
+    issue_id       BIGINT UNSIGNED NOT NULL,
+    room_id        VARCHAR(128) NOT NULL,
+    anchor_msg_id  VARCHAR(128) NOT NULL,
+    summary        VARCHAR(500) NOT NULL DEFAULT '',
+    verdict        VARCHAR(8)   NULL,                    -- ok 切分对 / bad 不对 / NULL 还没核
+    note           VARCHAR(500) NOT NULL DEFAULT '',
+    checked_by     VARCHAR(64)  NOT NULL DEFAULT '',
+    checked_at     BIGINT       NOT NULL DEFAULT 0,
+    PRIMARY KEY (sample_id, seq)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
 ]
 
@@ -440,6 +481,14 @@ async function addColumn(table: string, column: string, ddl: string): Promise<vo
 
 export async function ensureSchema(): Promise<void> {
   for (const sql of SCHEMA) await execute(sql)
+  // 群消息带引用前缀（企业微信「这是一条引用/回复消息：」/「This is a quote/reply:」）：zh / en / 空
+  await addColumn('wg_messages', 'quote_kind', "quote_kind VARCHAR(4) NOT NULL DEFAULT '' AFTER refer_id")
+  await execute(
+    `UPDATE wg_messages SET quote_kind = IF(content LIKE '这是一条引用/回复消息%', 'zh', 'en')
+     WHERE quote_kind = '' AND (content LIKE '这是一条引用/回复消息%' OR content LIKE 'This is a quote/reply%')`
+  )
+  // AI 输出的程序校验结果：第一次漏分 / 编号不对几条、重试后怎样、程序补齐几条（工单 TK-20261204-0027 验收第 3 条）
+  await addColumn('wg_issue_runs', 'check_info', 'check_info JSON NULL AFTER attempts')
   // 部门有没有在线客服（SaleSmartly）：0 = 只有对公群（渠道事业部），成员由管理员勾选企业微信员工，不从 SaleSmartly 拉
   await addColumn('departments', 'web_chat', 'web_chat TINYINT NOT NULL DEFAULT 1 AFTER group_chat')
   // 会话来源：ss = SaleSmartly；wg = 对公群里 AI 整理出的群问题（渠道号 -2）

@@ -286,8 +286,8 @@ export async function issueRoutes(app: FastifyInstance): Promise<void> {
     const c = await loadCtx(dept)
     const { staff } = c
     const ids = json<string[]>(r.message_ids, [])
-    const msgs = ids.length ? await query<{ msg_id: string; sender_id: string; sender_name: string; is_staff: number; is_self: number; at_list: unknown; content: string; send_time: number }>(
-      'SELECT msg_id, sender_id, sender_name, is_staff, is_self, at_list, content, send_time FROM wg_messages WHERE msg_id IN (?) ORDER BY send_time, msg_id', [ids]
+    const msgs = ids.length ? await query<{ msg_id: string; sender_id: string; sender_name: string; is_staff: number; is_self: number; at_list: unknown; content: string; refer_id: string; quote_kind: string; send_time: number }>(
+      'SELECT msg_id, sender_id, sender_name, is_staff, is_self, at_list, content, refer_id, quote_kind, send_time FROM wg_messages WHERE msg_id IN (?) ORDER BY send_time, msg_id', [ids]
     ) : []
     const e = effective(r, noAiHandler(r) ? firstAt(msgs, inDept(c)) : '')
     // 按 AI 判的处理人算首响 / 均响 / 处理时长和单题分（第二项规则）
@@ -325,6 +325,8 @@ export async function issueRoutes(app: FastifyInstance): Promise<void> {
           content: withAts(m.content, m.at_list),
           sendTime: Number(m.send_time),
           isResolved: m.msg_id === r.resolved_msg_id,
+          // 引用回复：机器人给了被引用消息编号的（refer），或内容带企业微信引用前缀的（zh / en）
+          quote: m.quote_kind || (m.refer_id ? 'refer' : ''),
           feedbackKind: fbBy.get(m.msg_id)?.kind || ''
         })),
         feedback: fbs,
@@ -389,6 +391,102 @@ export async function issueRoutes(app: FastifyInstance): Promise<void> {
       [dept.id, r.room_id, r.anchor_msg_id, r.id, item, clear ? 'clear' : 'set', full, system, before, after, reason, by, t]
     )
     await audit(req, clear ? 'issue_score_clear' : 'issue_score', `issue:${r.id}:${item}`, { item: ISSUE_ITEM_NAME[item], before, after, system, full, reason }, dept.id)
+    return { success: true }
+  })
+
+  // ─── 切分抽查（工单 TK-20261204-0027 验收第 4 条）：随机抽一批群问题，逐个标「切分对 / 不对」，算准确率 ───
+  /** 抽查批次列表（新的在前），带进度和准确率 */
+  app.get('/api/issues/samples', async (req) => {
+    const dept = await groupDept(req)
+    const rows = await query<{ id: number; day_from: string; day_to: string; size: number; created_by: string; created_at: number; checked: number; ok: number }>(
+      `SELECT s.id, s.day_from, s.day_to, s.size, s.created_by, s.created_at,
+              (SELECT COUNT(*) FROM wg_issue_sample_items x WHERE x.sample_id = s.id AND x.verdict IS NOT NULL) checked,
+              (SELECT COUNT(*) FROM wg_issue_sample_items x WHERE x.sample_id = s.id AND x.verdict = 'ok') ok
+       FROM wg_issue_samples s WHERE s.department_id = ? ORDER BY s.id DESC LIMIT 50`, [dept.id]
+    )
+    return {
+      success: true,
+      data: rows.map((r) => ({
+        id: Number(r.id), from: r.day_from, to: r.day_to, size: Number(r.size), createdBy: r.created_by, createdAt: Number(r.created_at),
+        checked: Number(r.checked), ok: Number(r.ok), accuracy: Number(r.checked) ? Math.round((Number(r.ok) / Number(r.checked)) * 1000) / 10 : null
+      }))
+    }
+  })
+
+  /** 新抽一批：从日期范围里随机抽 size 个群问题（默认 100） */
+  app.post('/api/issues/samples', async (req) => {
+    const dept = await groupDept(req)
+    const b = (req.body || {}) as { from?: string; to?: string; size?: number }
+    const re = /^\d{4}-\d{2}-\d{2}$/
+    if (!re.test(String(b.from)) || !re.test(String(b.to)) || String(b.from) > String(b.to)) throw new HttpError(400, '请选择日期')
+    const size = Math.min(300, Math.max(10, Math.trunc(Number(b.size) || 100)))
+    const picked = await query<{ id: number; room_id: string; anchor_msg_id: string; summary: string }>(
+      'SELECT id, room_id, anchor_msg_id, summary FROM wg_issues WHERE department_id = ? AND day BETWEEN ? AND ? ORDER BY RAND() LIMIT ?',
+      [dept.id, b.from, b.to, size]
+    )
+    if (!picked.length) throw new HttpError(400, '这段日期里没有群问题')
+    const res = await execute(
+      'INSERT INTO wg_issue_samples (department_id, day_from, day_to, size, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      [dept.id, b.from, b.to, picked.length, req.user!.username, now()]
+    )
+    const sid = res.insertId
+    await execute(
+      'INSERT INTO wg_issue_sample_items (sample_id, seq, issue_id, room_id, anchor_msg_id, summary) VALUES ?',
+      [picked.map((p, i) => [sid, i + 1, p.id, p.room_id, p.anchor_msg_id, (p.summary || '').slice(0, 500)])]
+    )
+    await audit(req, 'issue_sample_create', String(sid), { from: b.from, to: b.to, size: picked.length }, dept.id)
+    return { success: true, data: { id: sid, size: picked.length } }
+  })
+
+  /** 一批的明细：每个问题现在的编号（按第一条消息对回，重新分析过也找得到）、群、日期、状态、处理人、核对结果 */
+  app.get('/api/issues/samples/:sid', async (req) => {
+    const dept = await groupDept(req)
+    const sid = Number((req.params as { sid: string }).sid)
+    const [s] = await query<{ id: number }>('SELECT id FROM wg_issue_samples WHERE id = ? AND department_id = ?', [sid, dept.id])
+    if (!s) throw new HttpError(404, '抽查批次不存在')
+    const c = await loadCtx(dept)
+    const rows = await query<{ seq: number; summary: string; verdict: string | null; note: string; checked_by: string; checked_at: number; cur_id: number | null; room_name: string | null; day: string | null; status: string | null; handler_user_id: string | null; msg_cnt: number | null }>(
+      `SELECT x.seq, x.summary, x.verdict, x.note, x.checked_by, x.checked_at,
+              i.id cur_id, i.room_name, i.day, i.status, i.handler_user_id, JSON_LENGTH(i.message_ids) msg_cnt
+       FROM wg_issue_sample_items x
+       LEFT JOIN wg_issues i ON i.department_id = ? AND i.room_id = x.room_id AND i.anchor_msg_id = x.anchor_msg_id
+       WHERE x.sample_id = ? ORDER BY x.seq`, [dept.id, sid]
+    )
+    return {
+      success: true,
+      data: rows.map((r) => ({
+        seq: Number(r.seq), issueId: r.cur_id ? Number(r.cur_id) : null, summary: r.summary, roomName: r.room_name || '（问题已不存在）', day: r.day || '',
+        status: r.status || '', handlerName: r.handler_user_id ? c.staff.get(r.handler_user_id)?.nick || r.handler_user_id : '', msgCount: Number(r.msg_cnt || 0),
+        verdict: r.verdict, note: r.note, checkedBy: r.checked_by, checkedAt: Number(r.checked_at)
+      }))
+    }
+  })
+
+  /** 标一个问题：verdict = ok 切分对 / bad 不对 / null 清掉 */
+  app.put('/api/issues/samples/:sid/items/:seq', async (req) => {
+    const dept = await groupDept(req)
+    const p = req.params as { sid: string; seq: string }
+    const b = (req.body || {}) as { verdict?: string | null; note?: string }
+    const verdict = b.verdict === 'ok' || b.verdict === 'bad' ? b.verdict : null
+    const [s] = await query<{ id: number }>('SELECT id FROM wg_issue_samples WHERE id = ? AND department_id = ?', [Number(p.sid), dept.id])
+    if (!s) throw new HttpError(404, '抽查批次不存在')
+    const r = await execute(
+      'UPDATE wg_issue_sample_items SET verdict = ?, note = ?, checked_by = ?, checked_at = ? WHERE sample_id = ? AND seq = ?',
+      [verdict, String(b.note || '').slice(0, 500), verdict ? req.user!.username : '', verdict ? now() : 0, Number(p.sid), Number(p.seq)]
+    )
+    if (!r.affectedRows) throw new HttpError(404, '没有这个问题')
+    return { success: true }
+  })
+
+  /** 删掉一批抽查 */
+  app.delete('/api/issues/samples/:sid', async (req) => {
+    const dept = await groupDept(req)
+    const sid = Number((req.params as { sid: string }).sid)
+    const [s] = await query<{ id: number }>('SELECT id FROM wg_issue_samples WHERE id = ? AND department_id = ?', [sid, dept.id])
+    if (!s) throw new HttpError(404, '抽查批次不存在')
+    await execute('DELETE FROM wg_issue_sample_items WHERE sample_id = ?', [sid])
+    await execute('DELETE FROM wg_issue_samples WHERE id = ?', [sid])
+    await audit(req, 'issue_sample_delete', String(sid), null, dept.id)
     return { success: true }
   })
 

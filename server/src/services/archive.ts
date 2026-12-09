@@ -60,7 +60,7 @@ export async function testArchive(cfg: ArchiveSettings): Promise<{ ok: boolean; 
 
 // ─── 对公群同步用 ───────────────────────────────────────
 
-export interface ArchiveGroup { room_id: string; room_name: string; member_count: number; last_msg_at: number; msg_total: number }
+export interface ArchiveGroup { room_id: string; room_name: string; member_count: number; last_msg_at: number; msg_total: number; agent_name?: string }
 export interface ArchiveMember { user_id: string; nickname: string; is_staff: number; left_at: number }
 export interface ArchiveStaff { user_id: string; nickname: string; groups: number; msg_total: number }
 export interface ArchiveGap { agent_name: string; start: number; end: number; seconds: number }

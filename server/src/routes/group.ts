@@ -13,6 +13,7 @@ import { DEFAULT_RESOLVED, DEFAULT_UNRESOLVED } from '../issues/prompt'
 import { GroupBusyError, groupProgress, startGroupSync } from '../group/sync'
 import { refreshIssueSessions } from '../issues/sessions'
 import { wecomOwners } from '../wecom-members'
+import { listReconcile, reconcileRange } from '../group/reconcile'
 
 const AGENT_OFFLINE_SEC = 30 * 60
 
@@ -173,6 +174,49 @@ export async function groupRoutes(app: FastifyInstance): Promise<void> {
     // 会话记录里的群问题按新的挂靠对一遍
     await refreshIssueSessions(dept).catch((e) => console.error('[issues] 群问题写进会话记录失败', e))
     return { success: true }
+  })
+
+  /**
+   * 每天对账记录 + AI 输出校验统计（工单 TK-20261204-0027 验收第 1、3 条）：
+   * 对账 = 归档服务条数和平台入库条数按天核对；校验 = 最近 days 天每次 AI 分析的消息分配检查结果
+   */
+  app.get('/api/group/reconcile', async (req) => {
+    const dept = await groupDept(req)
+    const days = Math.min(90, Math.max(7, Number((req.query as { days?: string }).days) || 31))
+    const rec = await listReconcile(dept, days)
+    const from = new Date(); from.setDate(from.getDate() - days)
+    const pad = (n: number): string => String(n).padStart(2, '0')
+    const fromDay = `${from.getFullYear()}-${pad(from.getMonth() + 1)}-${pad(from.getDate())}`
+    const runs = await query<{ status: string; check_info: unknown }>(
+      'SELECT status, check_info FROM wg_issue_runs WHERE department_id = ? AND day >= ? AND updated_at >= ?', [dept.id, fromDay, Math.floor(from.getTime() / 1000)]
+    )
+    const c = { total: runs.length, failed: 0, recorded: 0, firstPass: 0, retryPass: 0, fixed: 0, fixedMsgs: 0 }
+    for (const r of runs) {
+      if (r.status !== 'ok') { c.failed++; continue }
+      const ci = (typeof r.check_info === 'string' ? JSON.parse(r.check_info) : r.check_info) as { firstUnassigned: number; firstBadOther: number; fixed: number } | null
+      if (!ci) continue
+      c.recorded++
+      if (ci.fixed > 0) { c.fixed++; c.fixedMsgs += ci.fixed } else if (ci.firstUnassigned || ci.firstBadOther) c.retryPass++
+      else c.firstPass++
+    }
+    return { success: true, data: { ...rec, check: c } }
+  })
+
+  /** 手动对账一段日期（最长 31 天，到昨天为止） */
+  app.post('/api/group/reconcile', async (req) => {
+    const dept = await groupDept(req)
+    const b = (req.body || {}) as { from?: string; to?: string }
+    const re = /^\d{4}-\d{2}-\d{2}$/
+    if (!re.test(String(b.from)) || !re.test(String(b.to)) || String(b.from) > String(b.to)) throw new HttpError(400, '请选择日期')
+    const days = (Date.parse(String(b.to)) - Date.parse(String(b.from))) / 86400000 + 1
+    if (days > 31) throw new HttpError(400, '一次最多对 31 天')
+    try {
+      const list = await reconcileRange(dept, String(b.from), String(b.to))
+      await audit(req, 'group_reconcile', dept.code, { from: b.from, to: b.to }, dept.id)
+      return { success: true, data: list }
+    } catch (err) {
+      throw new HttpError(502, `对账失败：${describeFetchError(err)}`)
+    }
   })
 
   /** 手动同步一段时间（按群会话开头的时间），最长 62 天 */

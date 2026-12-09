@@ -6,6 +6,7 @@ import { useAuth } from '../auth'
 import PageHeader from '../components/PageHeader'
 import { fmtTime } from '../utils'
 import { scoreColor } from '../constants'
+import SampleSheet from './IssueSamples'
 
 interface Issue {
   id: number; day: string; roomName: string; summary: string; messageCount: number
@@ -33,7 +34,8 @@ interface ListResp {
 }
 interface Detail {
   issue: Issue & { helpers: string[]; resolvedMsgId: string; avgReplySec: number | null; score: number | null; scoreParts: Record<string, number | null> | null; breakdown: Breakdown | null }
-  messages: Array<{ id: string; senderType: string; senderName: string; content: string; sendTime: number; isResolved: boolean; feedbackKind: string }>
+  /** quote：refer = 机器人给了被引用消息编号；zh / en = 内容带企业微信引用前缀 */
+  messages: Array<{ id: string; senderType: string; senderName: string; content: string; sendTime: number; isResolved: boolean; feedbackKind: string; quote?: string }>
   feedback: Fb[]
   scoreLogs?: ScoreLog[]
 }
@@ -279,7 +281,7 @@ export const IssueDrawer: React.FC<{ deptCode: string; id: number | null; onClos
                 <div key={m.id} className={`chat-bubble ${cls}`}>
                   <div className={`bubble-avatar ${cls}`}>{cls === 'customer' ? '客' : cls === 'bot' ? '机' : (m.senderName || '员').replace(/^.*[-－—]/, '').charAt(0)}</div>
                   <div className="bubble-body">
-                    <div className="bubble-name-time" style={{ textAlign: cls === 'staff' ? 'right' : 'left' }}>{m.senderName} · {hms(m.sendTime)}{m.isResolved ? ' · ✓ 解决' : ''}{m.feedbackKind ? ` · ⚑ ${FB_KIND[m.feedbackKind] || ''}` : ''}</div>
+                    <div className="bubble-name-time" style={{ textAlign: cls === 'staff' ? 'right' : 'left' }}>{m.senderName} · {hms(m.sendTime)}{m.quote ? ' · ↪ 引用回复' : ''}{m.isResolved ? ' · ✓ 解决' : ''}{m.feedbackKind ? ` · ⚑ ${FB_KIND[m.feedbackKind] || ''}` : ''}</div>
                     <div className={`bubble-text ${cls}`} style={m.isResolved ? { outline: '2px solid #2F855A', outlineOffset: 2 } : undefined}>{m.content}</div>
                   </div>
                 </div>
@@ -309,6 +311,7 @@ const IssuesPage: React.FC = () => {
   const [fbDecision, setFbDecision] = useState('counted')
   const [fbList, setFbList] = useState<Fb[] | null>(null)
   const [fbAll, setFbAll] = useState(false)
+  const [sampleOpen, setSampleOpen] = useState(false)
 
   const load = useCallback(async (): Promise<void> => {
     if (!dept) return
@@ -404,6 +407,7 @@ const IssuesPage: React.FC = () => {
               <div>最近分析 {data?.analysis.lastAt ? fmtTime(data.analysis.lastAt) : '—'}</div>
               <div>{data ? `${data.analysis.ok} 个群·天${data.analysis.failed ? `，失败 ${data.analysis.failed}` : ''}，约 ${(data.analysis.tokens / 10000).toFixed(1)} 万 tokens` : ''}</div>
             </div>
+            <Button onClick={() => setSampleOpen(true)}>切分抽查</Button>
             <Button onClick={() => setReOpen(true)} disabled={!!data?.analysis.progress}>重新分析</Button>
           </>
         }
@@ -479,6 +483,7 @@ const IssuesPage: React.FC = () => {
       )}
 
       <IssueDrawer deptCode={dept.code} id={openId} onClose={() => setOpenId(null)} onChanged={() => void load()} />
+      <SampleSheet deptCode={dept.code} visible={sampleOpen} defaultRange={range} onClose={() => setSampleOpen(false)} onOpenIssue={setOpenId} />
       <Modal title="重新分析" visible={reOpen} onCancel={() => setReOpen(false)} onOk={() => void reanalyze()} okText="开始">
         <div className="stack" style={{ gap: 12, paddingBottom: 8 }}>
           <div className="notice" style={{ marginTop: 0 }}>平时每 10 分钟同步一次群消息，聊完的群自动分析，没有新消息的直接用上次结果，不重复花钱。改了员工挂靠、群筛选后可以在这里重跑。</div>

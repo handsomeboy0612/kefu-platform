@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Button, DatePicker, Input, InputNumber, Modal, Popconfirm, Radio, RadioGroup, Select, Spin, Table, TabPane, Tabs, TextArea, Toast } from '@douyinfe/semi-ui'
+import { Button, DatePicker, Input, InputNumber, Modal, Popconfirm, Radio, RadioGroup, Select, Spin, Table, TabPane, Tabs, TextArea, Toast, Tooltip } from '@douyinfe/semi-ui'
 import { IconSearch } from '@douyinfe/semi-icons'
 import { api } from '../../api'
 import { useAuth } from '../../auth'
@@ -297,6 +297,113 @@ const RunsTab: React.FC<{ runs: Run[] }> = ({ runs }) => {
   )
 }
 
+interface RecRow {
+  day: string; rooms: number; archiveCnt: number; platformCnt: number; missingCnt: number; missingAfter: number; skippedCnt: number; gapSec: number
+  detail: { missingByRoom?: Record<string, number>; gaps?: Array<{ agent: string; start: number; end: number }> }; checkedAt: number
+}
+interface RecResp {
+  list: RecRow[]; cleanStreak: number
+  check: { total: number; failed: number; recorded: number; firstPass: number; retryPass: number; fixed: number; fixedMsgs: number }
+}
+
+/**
+ * 每天对账：归档服务里本部门的群消息 和 平台入库的逐条核对（缺的当场补存）；机器人采集中断另列。
+ * 下面是 AI 输出的程序校验统计：每条消息都分配、编号不越界（一次通过 / 重跑后通过 / 程序补齐）
+ */
+const ReconcileTab: React.FC<{ deptCode: string }> = ({ deptCode }) => {
+  const [data, setData] = useState<RecResp | null>(null)
+  const [range, setRange] = useState<[Date, Date] | null>(null)
+  const [running, setRunning] = useState(false)
+  const load = useCallback(() => {
+    api<RecResp>('/api/group/reconcile', { query: { dept: deptCode } }).then(setData).catch((e) => Toast.error((e as Error).message))
+  }, [deptCode])
+  useEffect(load, [load])
+  const run = async (): Promise<void> => {
+    let from: string, to: string
+    if (range) { from = ymdOf(range[0]); to = ymdOf(range[1]) } else {
+      const y = new Date(); y.setDate(y.getDate() - 1)
+      const f = new Date(); f.setDate(f.getDate() - 7)
+      from = ymdOf(f); to = ymdOf(y)
+    }
+    setRunning(true)
+    try {
+      const list = await api<RecRow[]>('/api/group/reconcile', { body: { from, to }, query: { dept: deptCode } })
+      const fixed = list.reduce((s, r) => s + r.missingCnt, 0)
+      Toast.success(`已核对 ${list.length} 天${fixed ? `，补存了 ${fixed} 条` : '，没有漏拉'}`)
+      load()
+    } catch (err) {
+      Toast.error((err as Error).message)
+    } finally {
+      setRunning(false)
+    }
+  }
+  if (!data) return <Spin />
+  const c = data.check
+  return (
+    <div className="stack">
+      <div className="panel">
+        <div className="panel-head">
+          <div className="panel-title" style={{ margin: 0 }}>群消息每天对账</div>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <DatePicker type="dateRange" value={range ?? undefined} style={{ width: 240 }} placeholder={['默认前 7 天', '到昨天']}
+              disabledDate={(d) => !!d && d.getTime() > Date.now() - 86400000} onChange={(v) => setRange(Array.isArray(v) && v[0] && v[1] ? [v[0] as Date, v[1] as Date] : null)} />
+            <Button loading={running} onClick={() => void run()}>立即核对</Button>
+          </div>
+        </div>
+        <div className="panel-desc" style={{ marginBottom: 0 }}>
+          每天凌晨 1 点后自动把前 7 天重新核一遍：归档服务里本部门算的群的消息，和平台存下来的逐条比对，缺的当场补存。
+          全是员工的内部群、别的部门的群按群筛选本来就不收，单独列「不收」。机器人掉线期间的消息归档服务里也没有、对账对不出来，所以采集中断也单独列出。
+          <div style={{ marginTop: 6 }}>
+            <b>截到昨天，连续 {data.cleanStreak} 天无漏拉</b>（补存后不缺、采集没中断）。
+          </div>
+        </div>
+      </div>
+      <div className="panel" style={{ padding: 0, overflow: 'hidden' }}>
+        <Table rowKey="day" size="small" dataSource={data.list} pagination={false} empty="还没有对过账，点「立即核对」"
+          columns={[
+            { title: '日期', dataIndex: 'day', width: 110 },
+            { title: '群', dataIndex: 'rooms', width: 60 },
+            { title: '归档服务', dataIndex: 'archiveCnt', width: 90 },
+            { title: '平台已有', dataIndex: 'platformCnt', width: 90 },
+            {
+              title: '缺的（已补存）', key: 'miss', width: 150,
+              render: (_: unknown, r: RecRow) => r.missingCnt
+                ? <Tooltip content={Object.entries(r.detail.missingByRoom || {}).map(([k, v]) => `${k}：${v} 条`).join('；')}>
+                    <span style={{ color: r.missingAfter ? '#9C3B26' : undefined }}>{r.missingCnt} 条{r.missingAfter ? `，补后还缺 ${r.missingAfter}` : '，已补齐'}</span>
+                  </Tooltip>
+                : <span className="pill-tag success">0</span>
+            },
+            { title: '不收（内部群等）', dataIndex: 'skippedCnt', width: 130 },
+            {
+              title: '采集中断', key: 'gap', width: 160,
+              render: (_: unknown, r: RecRow) => r.gapSec
+                ? <Tooltip content={(r.detail.gaps || []).map((g) => `${g.agent}：${fmtTime(g.start).slice(11, 16)} ~ ${fmtTime(g.end).slice(11, 16)}`).join('；')}>
+                    <span style={{ color: '#9C3B26' }}>{dur(r.gapSec)}</span>
+                  </Tooltip>
+                : '没有'
+            },
+            {
+              title: '结果', key: 'ok', width: 90,
+              render: (_: unknown, r: RecRow) => (!r.missingAfter && !r.gapSec ? <span className="pill-tag success">无漏拉</span> : <span className="pill-tag danger">有问题</span>)
+            },
+            { title: '核对时间', dataIndex: 'checkedAt', render: (v: number) => <span className="kpi-cell-sub">{fmtTime(v)}</span> }
+          ]} />
+      </div>
+      <div className="panel">
+        <div className="panel-title">AI 输出校验（最近 31 天）</div>
+        <div className="panel-desc" style={{ marginBottom: 0 }}>
+          程序校验 AI 的输出：问题里的消息编号必须是当天这个群的、每条消息最多属于一个问题、每条消息都要分到某个问题或归为无关消息、处理人和依据原话对得上。
+          没通过就带着具体错误让 AI 重跑；重跑后还有个别消息没分配的，程序把它们当无关消息补上（不编造问题），记在这里。
+          <div style={{ marginTop: 6 }}>
+            分析 {c.total} 次{c.failed ? `（失败 ${c.failed} 次）` : ''}；有校验记录的 {c.recorded} 次：一次通过 {c.firstPass}，重跑后通过 {c.retryPass}，程序补齐 {c.fixed} 次（共 {c.fixedMsgs} 条消息）。
+            {c.recorded < c.total - c.failed ? ` 另有 ${c.total - c.failed - c.recorded} 次是校验记录上线前分析的，没有记录。` : ''}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 /** 设置 → 对公群：归档服务状态、立即同步、员工挂靠、群筛选、同步记录（只有开了对公群的部门有） */
 const GroupSettingsTab: React.FC = () => {
   const { dept } = useAuth()
@@ -376,6 +483,7 @@ const GroupSettingsTab: React.FC = () => {
           <div style={{ paddingTop: 16 }}>{status ? <RulesTab deptCode={dept.code} config={status.config} defaults={status.ruleDefaults} onSaved={load} /> : <Spin />}</div>
         </TabPane>
         <TabPane tab="同步记录" itemKey="runs"><div style={{ paddingTop: 16 }}><RunsTab runs={status?.runs || []} /></div></TabPane>
+        <TabPane tab="每天对账" itemKey="reconcile"><div style={{ paddingTop: 16 }}><ReconcileTab deptCode={dept.code} /></div></TabPane>
       </Tabs>
 
       <Modal title="同步对公群" visible={syncOpen} onCancel={() => setSyncOpen(false)} onOk={() => void start()} okText="开始同步" confirmLoading={starting}>
