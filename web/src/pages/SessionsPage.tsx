@@ -10,12 +10,15 @@ import BatchScoreModal, { BatchProgress, useBatchJob } from '../components/Batch
 import { IssueDrawer, ScoreParts, StatusPill } from './IssuesPage'
 import { channelName, fmtDuration, GRADES, scoreColor } from '../constants'
 import { copyText, fmtTime } from '../utils'
+import { CorpTag } from '../components/CorpTag'
 
 export interface SessionItem {
   sessionId: string
   source?: 'ss' | 'wg'
   chatUserId: string
   customerName: string
+  /** 对公群：群属于哪个企业（云雾 / 涟溯…）；SaleSmartly 会话是空 */
+  corpName?: string
   sysUserId: number
   memberName: string
   participate: boolean
@@ -193,6 +196,7 @@ const SessionsPage: React.FC<{ embedded?: boolean; fixedSource?: 'ss' | 'wg' }> 
       render: (v: string, r: SessionItem) => (
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
           <span className="avatar-dot">{(v || '?').charAt(0)}</span>
+          {r.source === 'wg' && <CorpTag name={r.corpName} style={{ marginRight: 0, flexShrink: 0 }} />}
           <span
             className="copyable-name"
             title="点击复制"

@@ -6,7 +6,7 @@ import { audit, HttpError, listDepartments, resolveDepartment, type Department }
 import { execute, now, query } from '../db'
 import { getDeptSetting, isSectionConfigured } from '../settings'
 import { deptProjectId } from '../members'
-import { archiveGet, fetchGroupMembers, fetchGroups, type ArchiveHealth } from '../services/archive'
+import { archiveGet, fetchCorpNames, fetchGroupMembers, fetchGroups, type ArchiveHealth } from '../services/archive'
 import { describeFetchError } from '../services/salesmartly'
 import { getGroupConfig, parseKeywords, parseRules, parseThreshold, roomCounted, saveGroupConfig, type GroupConfig } from '../group/config'
 import { DEFAULT_RESOLVED, DEFAULT_UNRESOLVED } from '../issues/prompt'
@@ -103,6 +103,8 @@ export async function groupRoutes(app: FastifyInstance): Promise<void> {
       throw new HttpError(502, `拉群列表失败：${describeFetchError(err)}`)
     }
     const gc = await getGroupConfig(dept)
+    let corps = new Map<string, string>()
+    try { corps = await fetchCorpNames(cfg, groups) } catch { /* 拿不到企业名就不标 */ }
     // 一个群只该归一个部门：按别的部门现在保存的群筛选，标出它们也算的群
     const others: Array<{ name: string; gc: GroupConfig }> = []
     for (const d of await listDepartments()) if (d.groupChat && d.id !== dept.id) others.push({ name: d.name, gc: await getGroupConfig(d) })
@@ -116,7 +118,7 @@ export async function groupRoutes(app: FastifyInstance): Promise<void> {
       // 群名含排除关键词（按现在保存的设置）
       const excluded = gc.roomFilterMode === 'keyword' && gc.excludeKeywords.some((k) => (g.room_name || '').toLowerCase().includes(k.toLowerCase()))
       const alsoIn = internal ? [] : others.filter((o) => roomCounted(o.gc, g.room_id, g.room_name)).map((o) => o.name)
-      out.push({ roomId: g.room_id, roomName: g.room_name, memberCount: g.member_count, msgTotal: g.msg_total, lastMsgAt: g.last_msg_at, internal, excluded, alsoIn })
+      out.push({ roomId: g.room_id, roomName: g.room_name, corpName: corps.get(g.corp_id || '') || '', memberCount: g.member_count, msgTotal: g.msg_total, lastMsgAt: g.last_msg_at, internal, excluded, alsoIn })
     }
     return { success: true, data: out }
   })
@@ -125,7 +127,7 @@ export async function groupRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/group/staff', async (req) => {
     const dept = await groupDept(req)
     const projectId = await deptProjectId(dept)
-    const staff = await query<{ user_id: string; nickname: string; raw_name: string; sys_user_id: number; manual: number; last_seen_at: number; updated_by: string }>(
+    const staff = await query<{ user_id: string; nickname: string; raw_name: string; corp_name: string; sys_user_id: number; manual: number; last_seen_at: number; updated_by: string }>(
       'SELECT * FROM wg_staff ORDER BY sys_user_id = 0 DESC, nickname'
     )
     const members = await query<{ sys_user_id: number; nickname: string; department_id: number | null; participate: number; active: number }>(
@@ -141,7 +143,7 @@ export async function groupRoutes(app: FastifyInstance): Promise<void> {
         staff: staff.map((s) => {
           const m = byId.get(Number(s.sys_user_id))
           return {
-            userId: s.user_id, nickname: s.nickname, rawName: s.raw_name, sysUserId: Number(s.sys_user_id), manual: !!s.manual,
+            userId: s.user_id, nickname: s.nickname, rawName: s.raw_name, corpName: s.corp_name || '', sysUserId: Number(s.sys_user_id), manual: !!s.manual,
             lastSeenAt: Number(s.last_seen_at), memberName: m?.nickname || '',
             counted: !!m && m.department_id === dept.id && !!m.participate && !!m.active,
             ownedBy: m ? '' : owners.get(Number(s.sys_user_id)) || ''

@@ -24,6 +24,8 @@ interface IssueRow {
   handed_from: string; handover: string; upstream: number; difficulty_ai: number; feedback: unknown
   override_handed_from: string | null; override_handover: string | null; override_upstream: number | null; override_ignored: number | null
   confidence: number | string | null
+  /** 群属于哪个企业（wg_rooms，同步时记的；没同步过是 NULL） */
+  corp_name: string | null
   /** 主管复核（wg_issue_corrections）：有 corr_at = 复核过；handler / status 为 NULL = 没改 */
   corr_handler: string | null; corr_status: string | null; corr_reason: string | null; corr_by: string | null; corr_at: number | null
 }
@@ -95,6 +97,7 @@ function view(r: IssueRow, c: Ctx, e: EffIssue, mt?: IssueMetrics): Record<strin
     id: r.id,
     day: r.day,
     roomName: r.room_name || r.room_id,
+    corpName: r.corp_name || '',
     summary: r.summary,
     messageCount: json<string[]>(r.message_ids, []).length,
     handlerUserId: e.handler,
@@ -143,10 +146,12 @@ function view(r: IssueRow, c: Ctx, e: EffIssue, mt?: IssueMetrics): Record<strin
 const SELECT = `
   SELECT i.*, k.boundary_ok, k.handler_ok, k.status_ok, k.note, k.override_handler, k.override_status, k.difficulty, k.updated_by mark_by,
          k.override_handed_from, k.override_handover, k.override_upstream, k.override_ignored,
-         c.handler corr_handler, c.status corr_status, c.reason corr_reason, c.updated_by corr_by, c.updated_at corr_at
+         c.handler corr_handler, c.status corr_status, c.reason corr_reason, c.updated_by corr_by, c.updated_at corr_at,
+         wr.corp_name
   FROM wg_issues i
   LEFT JOIN wg_issue_marks k ON k.department_id = i.department_id AND k.room_id = i.room_id AND k.anchor_msg_id = i.anchor_msg_id
-  LEFT JOIN wg_issue_corrections c ON c.department_id = i.department_id AND c.room_id = i.room_id AND c.anchor_msg_id = i.anchor_msg_id`
+  LEFT JOIN wg_issue_corrections c ON c.department_id = i.department_id AND c.room_id = i.room_id AND c.anchor_msg_id = i.anchor_msg_id
+  LEFT JOIN wg_rooms wr ON wr.room_id = i.room_id`
 
 /** 机器人存消息时把「@某某」从正文里去掉了（只存在 at_list 里），显示时补回到前面；只 @ 人的消息正文是空的 */
 function withAts(content: string, atList: unknown): string {
@@ -160,7 +165,7 @@ const FB_TEXT: Record<string, string> = { complaint: '有效投诉', mild: '轻�
 function feedbackView(f: FeedbackItem, c: Ctx): Record<string, unknown> & { msgId: string; kind: string } {
   const t = c.staff.get(f.target)
   return {
-    msgId: f.msgId, issueId: f.issueId, roomName: f.roomName, day: f.day, at: f.at, quote: f.quote, reason: f.reason,
+    msgId: f.msgId, issueId: f.issueId, roomName: f.roomName, corpName: f.corpName, day: f.day, at: f.at, quote: f.quote, reason: f.reason,
     kind: f.kind, kindText: FB_TEXT[f.kind] || f.kind, aiKind: f.aiKind, ownFault: f.ownFault,
     targetUserId: f.target, targetName: t?.nick || f.target || '—', targetCounted: !!t?.counted,
     decision: f.decision, by: f.by, counted: f.counted

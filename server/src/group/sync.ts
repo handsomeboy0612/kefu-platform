@@ -10,7 +10,7 @@ import { listDepartments, type Department } from '../auth'
 import { getDeptSetting, isSectionConfigured } from '../settings'
 import { deptProjectId } from '../members'
 import {
-  fetchGaps, fetchGroupMembers, fetchGroups, fetchMessagesByRange, fetchStaff,
+  fetchCorpNames, fetchGaps, fetchGroupMembers, fetchGroups, fetchMessagesByRange, fetchStaff,
   type ArchiveGap, type ArchiveMessage
 } from '../services/archive'
 import { describeFetchError } from '../services/salesmartly'
@@ -115,6 +115,24 @@ export async function saveMessages(list: ArchiveMessage[]): Promise<void> {
   }
 }
 
+/**
+ * 归档服务里的全部群记下属于哪个企业（wg_rooms），群问题、会话记录按它标企业。
+ * 企业名这次没拿到（/health 失败）就保留上次的。
+ */
+export async function saveRooms(groups: ArchiveGroup[], corps: Map<string, string>): Promise<void> {
+  const t = now()
+  for (let i = 0; i < groups.length; i += 500) {
+    const batch = groups.slice(i, i + 500)
+    await execute(
+      `INSERT INTO wg_rooms (room_id, room_name, corp_id, corp_name, agent_name, updated_at) VALUES ?
+       ON DUPLICATE KEY UPDATE room_name = VALUES(room_name), corp_id = IF(VALUES(corp_id) = '', corp_id, VALUES(corp_id)),
+         corp_name = IF(VALUES(corp_name) = '', corp_name, VALUES(corp_name)), agent_name = VALUES(agent_name), updated_at = VALUES(updated_at)`,
+      [batch.map((g) => [g.room_id.slice(0, 128), (g.room_name || '').slice(0, 255), (g.corp_id || '').slice(0, 64),
+        (corps.get(g.corp_id || '') || '').slice(0, 128), (g.agent_name || '').slice(0, 64), t])]
+    )
+  }
+}
+
 /** 同步一个部门的对公群（[begin, end] 里的群消息） */
 async function doSync(dept: Department, projectId: string, begin: number, end: number, progress: GroupProgress): Promise<GroupSyncResult> {
   const cfg = await getDeptSetting(dept.code, 'archive')
@@ -124,6 +142,9 @@ async function doSync(dept: Department, projectId: string, begin: number, end: n
   // ① 哪些群算
   progress.phase = 'rooms'
   const groups = await fetchGroups(cfg)
+  let corps = new Map<string, string>()
+  try { corps = await fetchCorpNames(cfg, groups) } catch { /* 拿不到企业名就先空着，下次同步补上 */ }
+  await saveRooms(groups, corps)
   const rooms = await pickRooms(cfg, gc, groups, (total) => { progress.total = total; progress.done++ })
 
   // ② 拉消息
@@ -149,8 +170,13 @@ async function doSync(dept: Department, projectId: string, begin: number, end: n
   )
   const assessed = new Set(members.filter((m) => m.department_id === dept.id && m.participate && m.active).map((m) => Number(m.sys_user_id)))
   const groupNicks = new Map<string, string>()
+  const staffCorp = new Map<string, string>()
   try {
-    for (const s of await fetchStaff(cfg)) if (s.user_id && s.nickname) groupNicks.set(s.user_id, s.nickname)
+    for (const s of await fetchStaff(cfg)) {
+      if (s.user_id && s.nickname) groupNicks.set(s.user_id, s.nickname)
+      const corp = corps.get(s.corp_id || '')
+      if (s.user_id && corp) staffCorp.set(s.user_id, corp)
+    }
   } catch { /* 拉不到群昵称就只用个人昵称 */ }
   const filtered = [...byRoom.values()].flat()
   const staffSeen = new Map<string, string>()
@@ -180,10 +206,11 @@ async function doSync(dept: Department, projectId: string, begin: number, end: n
     }
     mapping.set(userId, sysUserId)
     await execute(
-      `INSERT INTO wg_staff (user_id, nickname, raw_name, sys_user_id, last_seen_at) VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO wg_staff (user_id, nickname, raw_name, corp_name, sys_user_id, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE nickname = VALUES(nickname), raw_name = IF(VALUES(raw_name) = '', raw_name, VALUES(raw_name)),
+         corp_name = IF(VALUES(corp_name) = '', corp_name, VALUES(corp_name)),
          sys_user_id = IF(manual = 1, sys_user_id, VALUES(sys_user_id)), last_seen_at = GREATEST(last_seen_at, VALUES(last_seen_at))`,
-      [userId.slice(0, 128), nick.slice(0, 128), rawName.slice(0, 128), sysUserId, lastSaid.get(userId) || 0]
+      [userId.slice(0, 128), nick.slice(0, 128), rawName.slice(0, 128), (staffCorp.get(userId) || '').slice(0, 128), sysUserId, lastSaid.get(userId) || 0]
     )
   }
 

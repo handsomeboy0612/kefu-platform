@@ -193,7 +193,7 @@ export async function confirmedFeedback(projectId: string, deptId: number, begin
 }
 
 export interface FeedbackItem {
-  msgId: string; issueId: number; roomId: string; roomName: string; day: string; at: number; quote: string; reason: string
+  msgId: string; issueId: number; roomId: string; roomName: string; corpName: string; day: string; at: number; quote: string; reason: string
   aiKind: string; aiTarget: string; ownFault: boolean; handler: string
   /** 以前主管改过的判定已不再生效，始终是 null；kind / target 都是 AI 的 */
   decision: 'ok' | 'no' | null; kind: string; target: string; by: string
@@ -203,8 +203,10 @@ export interface FeedbackItem {
 
 /** 一个部门全部 AI 标出的客户反馈 + 主管的判定 */
 export async function feedbackItems(deptId: number): Promise<FeedbackItem[]> {
-  const rows = await query<{ id: number; room_id: string; room_name: string; day: string; handler_user_id: string; feedback: unknown }>(
-    'SELECT id, room_id, room_name, day, handler_user_id, feedback FROM wg_issues WHERE department_id = ? AND feedback IS NOT NULL AND JSON_LENGTH(feedback) > 0',
+  const rows = await query<{ id: number; room_id: string; room_name: string; corp_name: string | null; day: string; handler_user_id: string; feedback: unknown }>(
+    `SELECT i.id, i.room_id, i.room_name, wr.corp_name, i.day, i.handler_user_id, i.feedback
+     FROM wg_issues i LEFT JOIN wg_rooms wr ON wr.room_id = i.room_id
+     WHERE i.department_id = ? AND i.feedback IS NOT NULL AND JSON_LENGTH(i.feedback) > 0`,
     [deptId]
   )
   const out: FeedbackItem[] = []
@@ -212,7 +214,7 @@ export async function feedbackItems(deptId: number): Promise<FeedbackItem[]> {
     const list = (typeof r.feedback === 'string' ? JSON.parse(r.feedback) : r.feedback) as Array<{ type: string; msg_id: string; target_id: string; own_fault: boolean; reason: string; at: number; quote: string }>
     for (const f of list || []) {
       out.push({
-        msgId: f.msg_id, issueId: r.id, roomId: r.room_id, roomName: r.room_name || r.room_id, day: r.day, at: Number(f.at) || 0, quote: f.quote || '', reason: f.reason || '',
+        msgId: f.msg_id, issueId: r.id, roomId: r.room_id, roomName: r.room_name || r.room_id, corpName: r.corp_name || '', day: r.day, at: Number(f.at) || 0, quote: f.quote || '', reason: f.reason || '',
         aiKind: f.type, aiTarget: f.target_id || '', ownFault: !!f.own_fault, handler: r.handler_user_id,
         decision: null, kind: f.type, target: f.target_id || r.handler_user_id, by: '',
         // 完全按 AI 的判断：能归到本人的算（表扬都算）；以前主管改过的记录（wg_feedback_marks）不再生效

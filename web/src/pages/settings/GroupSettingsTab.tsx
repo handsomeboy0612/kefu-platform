@@ -4,6 +4,7 @@ import { IconSearch } from '@douyinfe/semi-icons'
 import { api } from '../../api'
 import { useAuth } from '../../auth'
 import { fmtTime } from '../../utils'
+import { CorpTag, corpShort } from '../../components/CorpTag'
 
 interface GroupConfig { roomFilterMode: 'keyword' | 'manual'; roomKeyword: string; excludeKeywords: string[]; selectedRooms: string[]; gapMin: number; resolvedRules: string[]; unresolvedRules: string[]; reviewThreshold?: number }
 interface Run {
@@ -20,10 +21,20 @@ interface Status {
   lastMessageAt: number
   runs: Run[]
 }
-interface Staff { userId: string; nickname: string; rawName: string; sysUserId: number; manual: boolean; lastSeenAt: number; memberName: string; counted: boolean; ownedBy?: string }
-interface Room { roomId: string; roomName: string; memberCount: number; msgTotal: number; lastMsgAt: number; internal: boolean; excluded?: boolean; alsoIn?: string[] }
+interface Staff { userId: string; nickname: string; rawName: string; corpName: string; sysUserId: number; manual: boolean; lastSeenAt: number; memberName: string; counted: boolean; ownedBy?: string }
+interface Room { roomId: string; roomName: string; corpName: string; memberCount: number; msgTotal: number; lastMsgAt: number; internal: boolean; excluded?: boolean; alsoIn?: string[] }
 
 const TECH_RE = /技术支持|技术组|研发|开发/
+
+/** 按企业筛选的下拉（列表里有两个以上企业才显示）；'' = 全部 */
+const CorpFilter: React.FC<{ names: string[]; value: string; onChange: (v: string) => void }> = ({ names, value, onChange }) => {
+  const corps = [...new Set(names.filter(Boolean))].sort((a, b) => a.localeCompare(b, 'zh'))
+  if (corps.length < 2) return null
+  return (
+    <Select value={value} onChange={(v) => onChange(String(v || ''))} style={{ width: 200 }}
+      optionList={[{ value: '', label: '全部企业' }, ...corps.map((n) => ({ value: n, label: corpShort(n) }))]} />
+  )
+}
 
 const PHASE = { rooms: '筛选群', messages: '拉群消息', save: '存消息、挂靠员工' } as Record<string, string>
 const day = (sec: number): string => fmtTime(sec).slice(0, 10)
@@ -33,6 +44,7 @@ const dur = (sec: number): string => (sec >= 3600 ? `${Math.floor(sec / 3600)} �
 const StaffTab: React.FC<{ deptCode: string }> = ({ deptCode }) => {
   const [data, setData] = useState<{ staff: Staff[]; members: Array<{ sysUserId: number; nickname: string; inDept: boolean }> } | null>(null)
   const [kw, setKw] = useState('')
+  const [corp, setCorp] = useState('')
   const load = useCallback(() => {
     api<typeof data>('/api/group/staff', { query: { dept: deptCode } }).then(setData).catch((e) => Toast.error((e as Error).message))
   }, [deptCode])
@@ -51,7 +63,7 @@ const StaffTab: React.FC<{ deptCode: string }> = ({ deptCode }) => {
   // 先看计入的，再看像技术支持却没挂上的，其余（商务、渠道等）放后面
   const rank = (s: Staff): number => (s.counted ? 0 : s.sysUserId ? 1 : TECH_RE.test(s.nickname) ? 2 : 3)
   const list = data.staff
-    .filter((s) => !kw || `${s.nickname} ${s.rawName} ${s.memberName}`.includes(kw))
+    .filter((s) => (!kw || `${s.nickname} ${s.rawName} ${s.memberName}`.includes(kw)) && (!corp || s.corpName === corp))
     .sort((a, b) => rank(a) - rank(b) || b.lastSeenAt - a.lastSeenAt)
   const options = [
     { value: -1, label: '自动匹配' },
@@ -59,7 +71,7 @@ const StaffTab: React.FC<{ deptCode: string }> = ({ deptCode }) => {
     ...data.members.map((m) => ({ value: m.sysUserId, label: m.inDept ? m.nickname : `${m.nickname}（其他部门）` }))
   ]
   const columns = [
-    { title: '群里的员工', dataIndex: 'nickname', render: (v: string, s: Staff) => <div><b style={{ fontWeight: 500 }}>{v || s.rawName}</b>{s.rawName && s.rawName !== v && <div className="kpi-cell-sub">个人昵称：{s.rawName}</div>}</div> },
+    { title: '群里的员工', dataIndex: 'nickname', render: (v: string, s: Staff) => <div><CorpTag name={s.corpName} /><b style={{ fontWeight: 500 }}>{v || s.rawName}</b>{s.rawName && s.rawName !== v && <div className="kpi-cell-sub">个人昵称：{s.rawName}</div>}</div> },
     {
       title: '对应的成员', key: 'map', width: 260,
       render: (_: unknown, s: Staff) => s.ownedBy
@@ -82,8 +94,12 @@ const StaffTab: React.FC<{ deptCode: string }> = ({ deptCode }) => {
       <div className="panel-desc">
         机器人上传的群消息里只有企业微信的昵称，要挂到 SaleSmartly 成员上才知道是谁。平台会按群昵称自动匹配（去掉「技术支持部-」这类前缀后同名优先，再按包含匹配）；
         匹配错了或者没匹配上的，在这里手动指定。只有挂到本部门、勾了「参与考核」的人，处理的群问题才计入考核。
+        同一个人在不同企业的企业微信账号（如云雾、涟溯）是分开的两行，名字前面标了是哪个企业的账号，要分别挂。
       </div>
-      <Input prefix={<IconSearch />} placeholder="搜员工昵称" value={kw} onChange={setKw} showClear style={{ width: 260, marginBottom: 12 }} />
+      <div style={{ display: 'flex', gap: 12, marginBottom: 12 }}>
+        <Input prefix={<IconSearch />} placeholder="搜员工昵称" value={kw} onChange={setKw} showClear style={{ width: 260 }} />
+        <CorpFilter names={data.staff.map((s) => s.corpName)} value={corp} onChange={setCorp} />
+      </div>
       <Table rowKey="userId" size="middle" columns={columns} dataSource={list} pagination={list.length > 20 ? { pageSize: 20 } : false} />
     </div>
   )
@@ -95,6 +111,7 @@ const ConfigTab: React.FC<{ deptCode: string; config: GroupConfig; onSaved: () =
   const [rooms, setRooms] = useState<Room[] | null>(null)
   const [saving, setSaving] = useState(false)
   const [kw, setKw] = useState('')
+  const [corp, setCorp] = useState('')
   const [exText, setExText] = useState((config.excludeKeywords || []).join('，'))
   useEffect(() => { setC(config); setExText((config.excludeKeywords || []).join('，')) }, [config])
   useEffect(() => { setC((p) => ({ ...p, excludeKeywords: exText.split(/[,，、\s]+/).map((x) => x.trim()).filter(Boolean) })) }, [exText])
@@ -127,7 +144,7 @@ const ConfigTab: React.FC<{ deptCode: string; config: GroupConfig; onSaved: () =
     }
   }
   const toggle = (id: string, on: boolean): void => setC((p) => ({ ...p, selectedRooms: on ? [...new Set([...p.selectedRooms, id])] : p.selectedRooms.filter((x) => x !== id) }))
-  const list = (rooms || []).filter((r) => !kw || r.roomName.includes(kw))
+  const list = (rooms || []).filter((r) => (!kw || r.roomName.includes(kw)) && (!corp || r.corpName === corp))
 
   return (
     <div className="stack">
@@ -160,7 +177,10 @@ const ConfigTab: React.FC<{ deptCode: string; config: GroupConfig; onSaved: () =
             {overlap ? <span style={{ color: '#8E3420' }}>，其中 {overlap} 个别的部门也算（一个群只该归一个部门，请调整关键词）</span> : null}
           </span>
         </div>
-        <Input prefix={<IconSearch />} placeholder="搜群名" value={kw} onChange={setKw} showClear style={{ width: 260, margin: '8px 0 12px' }} />
+        <div style={{ display: 'flex', gap: 12, margin: '8px 0 12px' }}>
+          <Input prefix={<IconSearch />} placeholder="搜群名" value={kw} onChange={setKw} showClear style={{ width: 260 }} />
+          <CorpFilter names={(rooms || []).map((r) => r.corpName)} value={corp} onChange={setCorp} />
+        </div>
         {!rooms ? <Spin /> : (
           <Table rowKey="roomId" size="small" dataSource={list} pagination={list.length > 20 ? { pageSize: 20 } : false}
             columns={[
@@ -170,7 +190,7 @@ const ConfigTab: React.FC<{ deptCode: string; config: GroupConfig; onSaved: () =
                   ? <input type="checkbox" checked={c.selectedRooms.includes(r.roomId)} onChange={(e) => toggle(r.roomId, e.target.checked)} />
                   : included.has(r.roomId) ? <span className="pill-tag success">算</span> : <span className="pill-tag muted">不算</span>
               },
-              { title: '群名', dataIndex: 'roomName', render: (v: string, r: Room) => <span>{v || r.roomId}{r.internal && <span className="form-hint" style={{ margin: '0 0 0 8px' }}>内部群</span>}{!r.internal && r.excluded && <span className="form-hint" style={{ margin: '0 0 0 8px' }}>已排除</span>}{included.has(r.roomId) && !!r.alsoIn?.length && <span className="pill-tag danger" style={{ marginLeft: 8 }}>{r.alsoIn.join('、')}也算</span>}</span> },
+              { title: '群名', dataIndex: 'roomName', render: (v: string, r: Room) => <span><CorpTag name={r.corpName} />{v || r.roomId}{r.internal && <span className="form-hint" style={{ margin: '0 0 0 8px' }}>内部群</span>}{!r.internal && r.excluded && <span className="form-hint" style={{ margin: '0 0 0 8px' }}>已排除</span>}{included.has(r.roomId) && !!r.alsoIn?.length && <span className="pill-tag danger" style={{ marginLeft: 8 }}>{r.alsoIn.join('、')}也算</span>}</span> },
               { title: '人数', dataIndex: 'memberCount', width: 80 },
               { title: '消息数', dataIndex: 'msgTotal', width: 90 },
               { title: '最近消息', dataIndex: 'lastMsgAt', width: 150, render: (v: number) => fmtTime(v, '—') }

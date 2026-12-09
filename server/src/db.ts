@@ -253,6 +253,17 @@ const SCHEMA: string[] = [
     KEY idx_room_time (room_id, send_time)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
+  // 归档服务里的群属于哪个企业（云雾、涟溯两个机器人各采各企业的群，数据合在一起算）：同步时整表刷新，
+  // 群问题、会话记录、群筛选按它标出企业
+  `CREATE TABLE IF NOT EXISTS wg_rooms (
+    room_id      VARCHAR(128) NOT NULL PRIMARY KEY,
+    room_name    VARCHAR(255) NOT NULL DEFAULT '',
+    corp_id      VARCHAR(64)  NOT NULL DEFAULT '',
+    corp_name    VARCHAR(128) NOT NULL DEFAULT '',   -- 采集这个群的机器人所在企业（如「涟溯科技」）
+    agent_name   VARCHAR(64)  NOT NULL DEFAULT '',   -- 采集它的机器人账号
+    updated_at   BIGINT       NOT NULL DEFAULT 0
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
   // AI 识别出的对公群问题（一个问题可以跨天，算在开始那天）
   `CREATE TABLE IF NOT EXISTS wg_issues (
     id              BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
@@ -517,6 +528,8 @@ export async function ensureSchema(): Promise<void> {
     `UPDATE wg_messages SET quote_kind = IF(content LIKE '这是一条引用/回复消息%', 'zh', 'en')
      WHERE quote_kind = '' AND (content LIKE '这是一条引用/回复消息%' OR content LIKE 'This is a quote/reply%')`
   )
+  // 群内员工是哪个企业的账号（同一个人的云雾、涟溯账号是两行，挂靠时要分得清）
+  await addColumn('wg_staff', 'corp_name', "corp_name VARCHAR(128) NOT NULL DEFAULT '' AFTER raw_name")
   // AI 给的置信度（0~1，提示词 issue-v9 起有；以前分析的是 NULL）
   await addColumn('wg_issues', 'confidence', 'confidence DECIMAL(3,2) NULL AFTER status')
   // AI 输出的程序校验结果：第一次漏分 / 编号不对几条、重试后怎样、程序补齐几条（工单 TK-20261204-0027 验收第 3 条）

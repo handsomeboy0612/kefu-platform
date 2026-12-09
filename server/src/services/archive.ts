@@ -60,9 +60,9 @@ export async function testArchive(cfg: ArchiveSettings): Promise<{ ok: boolean; 
 
 // ─── 对公群同步用 ───────────────────────────────────────
 
-export interface ArchiveGroup { room_id: string; room_name: string; member_count: number; last_msg_at: number; msg_total: number; agent_name?: string }
+export interface ArchiveGroup { room_id: string; room_name: string; member_count: number; last_msg_at: number; msg_total: number; agent_name?: string; corp_id?: string }
 export interface ArchiveMember { user_id: string; nickname: string; is_staff: number; left_at: number }
-export interface ArchiveStaff { user_id: string; nickname: string; groups: number; msg_total: number }
+export interface ArchiveStaff { user_id: string; nickname: string; corp_id?: string; groups: number; msg_total: number }
 export interface ArchiveGap { agent_name: string; start: number; end: number; seconds: number }
 export interface ArchiveMessage {
   msg_id: string
@@ -90,6 +90,21 @@ export const fetchStaff = async (cfg: ArchiveSettings): Promise<ArchiveStaff[]> 
 
 export const fetchGaps = async (cfg: ArchiveSettings, begin: number, end: number): Promise<ArchiveGap[]> =>
   (await archiveGet<{ list: ArchiveGap[] }>(cfg, '/gaps', { begin, end })).list || []
+
+/**
+ * 企业 ID → 企业名。归档服务的群列表只有 corp_id 和采集它的机器人，企业名在 /health 的采集端里，按机器人对上。
+ * 员工（is_staff = 1）和采集他所在群的机器人是同一个企业，所以员工的 corp_id 也能用这张表查名字。
+ */
+export async function fetchCorpNames(cfg: ArchiveSettings, groups: ArchiveGroup[]): Promise<Map<string, string>> {
+  const h = await archiveGet<ArchiveHealth>(cfg, '/health')
+  const byAgent = new Map((h.agents || []).map((a) => [a.agent_name, a.corp_name]))
+  const out = new Map<string, string>()
+  for (const g of groups) {
+    const name = g.agent_name ? byAgent.get(g.agent_name) : ''
+    if (g.corp_id && name && !out.has(g.corp_id)) out.set(g.corp_id, name)
+  }
+  return out
+}
 
 /** 按时间段拉群消息（游标翻页，按 (send_time, msg_id) 升序） */
 export async function fetchMessagesByRange(cfg: ArchiveSettings, begin: number, end: number): Promise<ArchiveMessage[]> {

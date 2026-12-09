@@ -5,11 +5,14 @@ import { api } from '../api'
 import { useAuth } from '../auth'
 import PageHeader from '../components/PageHeader'
 import { fmtTime } from '../utils'
+import { CorpTag, corpShort } from '../components/CorpTag'
 import { scoreColor } from '../constants'
 import SampleSheet from './IssueSamples'
 
 interface Issue {
   id: number; day: string; roomName: string; summary: string; messageCount: number
+  /** 群属于哪个企业（云雾 / 涟溯…）；没同步到是空 */
+  corpName: string
   handlerUserId: string; handlerName: string; handlerMember: string; counted: boolean; handlerReason: string
   status: string; evidence: string; difficulty: number; syncGapSec: number | null
   firstCustomerAt: number; firstReplySec: number | null; resolveSec: number | null
@@ -28,7 +31,7 @@ interface Issue {
 interface CorrLog { action: string; beforeHandler: string; beforeStatus: string; afterHandler: string; afterStatus: string; reason: string; by: string; at: number }
 /** AI 标出的客户反馈（投诉 / 抱怨 / 表扬） */
 export interface Fb {
-  msgId: string; issueId: number; roomName: string; day: string; at: number; quote: string; reason: string
+  msgId: string; issueId: number; roomName: string; corpName?: string; day: string; at: number; quote: string; reason: string
   kind: string; kindText: string; aiKind: string; ownFault: boolean; targetUserId: string; targetName: string; targetCounted: boolean
   counted: boolean
 }
@@ -65,7 +68,7 @@ export const FeedbackRow: React.FC<{ f: Fb; onOpen?: (issueId: number) => void }
       <span className={`pill-tag ${FB_CLASS[f.kind] || 'muted'}`}>{FB_KIND[f.kind] || f.kind}</span>
       <span className="fb-quote">「{f.quote}」</span>
       <div className="kpi-cell-sub">
-        {fmtTime(f.at).slice(5)} · {f.roomName} · 针对 {f.targetName.replace(/^.*[-－—]/, '')}{!f.targetCounted && '（不计入）'}
+        {fmtTime(f.at).slice(5)} · <CorpTag name={f.corpName} />{f.roomName} · 针对 {f.targetName.replace(/^.*[-－—]/, '')}{!f.targetCounted && '（不计入）'}
         {f.kind !== 'praise' && <> · AI：{f.ownFault ? '能归到本人' : '上游 / 价格 / 政策等原因'}</>}
         {f.reason ? ` · ${f.reason}` : ''}
         {onOpen && <> · <a className="copyable-name" onClick={() => onOpen(f.issueId)}>看聊天记录</a></>}
@@ -345,7 +348,7 @@ export const IssueDrawer: React.FC<{ deptCode: string; id: number | null; onClos
 
   const i = d?.issue
   return (
-    <SideSheet title={i ? `${i.day} · ${i.roomName}` : ''} visible={!!id} onCancel={onClose} width={680} bodyStyle={{ padding: 0 }}>
+    <SideSheet title={i ? `${i.day} · ${i.roomName}${i.corpName ? `（${corpShort(i.corpName)}）` : ''}` : ''} visible={!!id} onCancel={onClose} width={680} bodyStyle={{ padding: 0 }}>
       {!d || !i ? <div style={{ padding: 40, textAlign: 'center' }}><Spin /></div> : (
         <>
           <div className="score-card">
@@ -482,7 +485,7 @@ const IssuesPage: React.FC = () => {
         </div>
       )
     },
-    { title: '问题', dataIndex: 'summary', render: (v: string, r: Issue) => <div><div style={{ fontWeight: 500 }}>{v}</div><div className="kpi-cell-sub">{r.roomName} · {r.messageCount} 条消息</div></div> },
+    { title: '问题', dataIndex: 'summary', render: (v: string, r: Issue) => <div><div style={{ fontWeight: 500 }}>{v}</div><div className="kpi-cell-sub"><CorpTag name={r.corpName} />{r.roomName} · {r.messageCount} 条消息</div></div> },
     {
       title: '处理人', dataIndex: 'handlerName', width: 150,
       render: (v: string, r: Issue) => v

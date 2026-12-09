@@ -48,6 +48,8 @@ interface SessionDbRow {
   issue_difficulty: number
   issue_upstream: number
   issue_duty: number
+  /** 对公群：群属于哪个企业（wg_rooms）；SaleSmartly 会话是 NULL */
+  corp_name: string | null
 }
 
 const toView = (r: SessionDbRow): Record<string, unknown> => ({
@@ -55,6 +57,7 @@ const toView = (r: SessionDbRow): Record<string, unknown> => ({
   source: r.source,
   chatUserId: r.chat_user_id,
   customerName: r.customer_name,
+  corpName: r.corp_name || '',
   sysUserId: Number(r.sys_user_id),
   memberName: r.nickname,
   /** 负责客服这时是否参与考核（不参与的会话照样显示，只是不算进看板和绩效） */
@@ -109,7 +112,8 @@ const SELECT = `
   SELECT s.session_id, s.source, s.chat_user_id, s.customer_name, s.sys_user_id, s.channel, s.start_time, s.end_time, s.assign_time,
          s.star_score, s.msg_count, s.user_msg_count, s.kf_msg_count, s.msgs_synced, m.nickname, m.participate, m.active,
          sc.status sc_status, sc.total_score sc_total, sc.grade sc_grade, sc.reviewed sc_reviewed, s.issue_id, s.issue_status, s.issue_summary,
-         s.issue_first_sec, s.issue_first_from, s.issue_avg_sec, s.issue_resolve_sec, s.issue_sync_gap_sec, s.issue_difficulty, s.issue_upstream, s.issue_duty`
+         s.issue_first_sec, s.issue_first_from, s.issue_avg_sec, s.issue_resolve_sec, s.issue_sync_gap_sec, s.issue_difficulty, s.issue_upstream, s.issue_duty,
+         (SELECT wr.corp_name FROM wg_rooms wr WHERE s.source = 'wg' AND wr.room_id = s.room_id) corp_name`
 
 export async function deptScope(req: FastifyRequest): Promise<{ dept: Department; projectId: string }> {
   const dept = await resolveDepartment(req, (req.query as { dept?: string }).dept)
