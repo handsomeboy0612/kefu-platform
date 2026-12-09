@@ -58,6 +58,7 @@ interface IssueRow {
   first_reply_at: number
   resolved_at: number
   created_at: number
+  confidence?: number | string | null
   handed_from?: string
   handover?: string
   upstream?: number
@@ -84,6 +85,8 @@ export interface AiIssue {
   upstream: boolean
   difficulty: 'simple' | 'normal' | 'hard'
   feedback: AiFeedback[]
+  /** AI 给的置信度 0~1；没给或给得不对是 null */
+  confidence: number | null
 }
 
 /** AI 标出的客户反馈（AI 判断能归到本人的计入第二项满意度） */
@@ -203,6 +206,16 @@ async function buildInput(deptId: number, roomId: string, roomName: string, day:
   return { text, msgs, carried, staffIds, msgHash }
 }
 
+/** 置信度：0~1 的小数；给成百分数（85）的折回 0.85；别的都当没给 */
+export function parseConfidence(v: unknown): number | null {
+  if (v === null || v === undefined || v === '') return null
+  let n = Number(v)
+  if (!Number.isFinite(n) || n < 0) return null
+  if (n > 1 && n <= 100) n = n / 100
+  if (n > 1) return null
+  return Math.round(n * 100) / 100
+}
+
 /** 程序校验发现的「消息分配」问题：今天的消息既没分进问题也没放进无关消息（漏分）；无关消息里的编号不是今天的消息（越界） */
 export interface AssignCheck { unassigned: string[]; badOther: string[] }
 
@@ -296,7 +309,8 @@ export function validate(raw: unknown, b: Pick<Built, 'msgs' | 'carried' | 'staf
       handover,
       upstream: x.upstream === true || x.upstream === 'true',
       difficulty: (['simple', 'normal', 'hard'].includes(diff) ? diff : 'simple') as AiIssue['difficulty'],
-      feedback: fb
+      feedback: fb,
+      confidence: parseConfidence(x.confidence)
     })
   }
   // 每条今天的消息都要分配：要么在某个问题里，要么在 other_message_ids 里
@@ -417,12 +431,12 @@ async function applyDay(dept: Department, roomId: string, roomName: string, day:
       const anchor = [...own].sort((a, b2) => a.send_time - b2.send_time)[0].msg_id
       const res = await execute(
         `INSERT INTO wg_issues (department_id, room_id, room_name, day, updated_day, anchor_msg_id, summary, customer_ids, message_ids,
-           handler_user_id, handler_reason, helper_ids, handed_from, handover, upstream, difficulty_ai, status, resolved_msg_id, evidence, feedback,
+           handler_user_id, handler_reason, helper_ids, handed_from, handover, upstream, difficulty_ai, status, confidence, resolved_msg_id, evidence, feedback,
            first_customer_at, first_reply_at, resolved_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, CAST(? AS JSON), CAST(? AS JSON), ?, ?, CAST(? AS JSON), ?, ?, ?, ?, ?, ?, ?, CAST(? AS JSON), ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, CAST(? AS JSON), CAST(? AS JSON), ?, ?, CAST(? AS JSON), ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS JSON), ?, ?, ?, ?)`,
         [dept.id, roomId, roomName.slice(0, 255), day, day, anchor, x.summary, JSON.stringify(x.customer_ids), JSON.stringify(x.message_ids),
           x.handler_id, x.handler_reason, JSON.stringify(x.helper_ids), x.handed_from_id || '', x.handover || '', x.upstream ? 1 : 0, DIFF[x.difficulty] || 1,
-          x.status, x.resolved_msg_id, x.evidence, JSON.stringify(stored(x.feedback)),
+          x.status, x.confidence ?? null, x.resolved_msg_id, x.evidence, JSON.stringify(stored(x.feedback)),
           t.first_customer_at, t.first_reply_at, t.resolved_at, now()]
       )
       created.push(res.insertId)
@@ -445,12 +459,12 @@ async function applyDay(dept: Department, roomId: string, roomName: string, day:
       await execute(
         `UPDATE wg_issues SET updated_day = ?, summary = ?, customer_ids = CAST(? AS JSON), message_ids = CAST(? AS JSON), handler_user_id = ?,
            handler_reason = ?, helper_ids = CAST(? AS JSON), handed_from = ?, handover = ?, upstream = ?, difficulty_ai = ?,
-           status = ?, resolved_msg_id = ?, evidence = ?, feedback = CAST(? AS JSON), first_customer_at = ?, first_reply_at = ?, resolved_at = ?
+           status = ?, confidence = ?, resolved_msg_id = ?, evidence = ?, feedback = CAST(? AS JSON), first_customer_at = ?, first_reply_at = ?, resolved_at = ?
          WHERE id = ?`,
         [day, x.summary || old.summary, JSON.stringify([...new Set([...json<string[]>(old.customer_ids, []), ...x.customer_ids])]), JSON.stringify(ids),
           handler, x.handler_reason || old.handler_reason, JSON.stringify(x.helper_ids), handedFrom, handover,
           x.upstream || Number(old.upstream) ? 1 : 0, Math.max(DIFF[x.difficulty] || 1, Number(old.difficulty_ai) || 1),
-          x.status, x.resolved_msg_id, x.evidence || old.evidence, JSON.stringify(fb),
+          x.status, x.confidence ?? (old.confidence == null ? null : Number(old.confidence)), x.resolved_msg_id, x.evidence || old.evidence, JSON.stringify(fb),
           t.first_customer_at, t.first_reply_at, t.resolved_at, old.id]
       )
     }
@@ -472,11 +486,11 @@ async function rollbackFrom(deptId: number, roomId: string, day: string): Promis
         await conn.query(
           `UPDATE wg_issues SET updated_day = ?, summary = ?, customer_ids = CAST(? AS JSON), message_ids = CAST(? AS JSON), handler_user_id = ?,
              handler_reason = ?, helper_ids = CAST(? AS JSON), handed_from = ?, handover = ?, upstream = ?, difficulty_ai = ?,
-             status = ?, resolved_msg_id = ?, evidence = ?, feedback = CAST(? AS JSON), first_customer_at = ?, first_reply_at = ?, resolved_at = ?
+             status = ?, confidence = ?, resolved_msg_id = ?, evidence = ?, feedback = CAST(? AS JSON), first_customer_at = ?, first_reply_at = ?, resolved_at = ?
            WHERE id = ?`,
           [p.updated_day, p.summary, JSON.stringify(json(p.customer_ids, [])), JSON.stringify(json(p.message_ids, [])), p.handler_user_id,
             p.handler_reason, JSON.stringify(json(p.helper_ids, [])), p.handed_from || '', p.handover || '', Number(p.upstream) || 0, Number(p.difficulty_ai) || 1,
-            p.status, p.resolved_msg_id, p.evidence, JSON.stringify(json(p.feedback, [])), p.first_customer_at, p.first_reply_at, p.resolved_at, p.id]
+            p.status, p.confidence == null ? null : Number(p.confidence), p.resolved_msg_id, p.evidence, JSON.stringify(json(p.feedback, [])), p.first_customer_at, p.first_reply_at, p.resolved_at, p.id]
         )
       }
       await conn.query('UPDATE wg_issue_runs SET applied = 0 WHERE department_id = ? AND room_id = ? AND day = ?', [deptId, roomId, r.day])

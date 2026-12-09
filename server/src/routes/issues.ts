@@ -1,6 +1,6 @@
 /**
  * 群问题接口（AI 分问题的结果）：列表、每人汇总、详情、AI 标出的客户反馈（投诉 / 抱怨 / 表扬）、重新分析。
- * 技术支持部第二项按这里的结果计分：处理人、状态等完全以 AI 的判断为准（2026-12-02 起去掉了主管核对和修改）；
+ * 技术支持部第二项按这里的结果计分：处理人、状态按 AI 的判断，AI 置信度低的进待复核，主管复核改过的按改的（2026-12-02 去掉过主管修改，12-09 按王智智要求加回来）；
  * 评分明细里的四项分数（首次响应 / 平均响应 / 处理时效 / 是否解决）主管可以改分并写理由（2026-12-04），算进处理人的第二项。
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
@@ -9,7 +9,8 @@ import { execute, now, query } from '../db'
 import { ISSUE_ITEM_NAME, ISSUE_ITEMS, issueScoreOverrides, type IssueItem } from '../issues/score-overrides'
 import { deptProjectId } from '../members'
 import { AnalyzeBusyError, analyzeProgress, startAnalyze } from '../issues/analyze'
-import { effective, firstAt, issueMetrics, metricsCtx, type EffIssue, type IssueMsg, type IssueMetrics, type MetricsCtx } from '../issues/sessions'
+import { effective, firstAt, issueMetrics, metricsCtx, refreshIssueSessions, type EffIssue, type IssueMsg, type IssueMetrics, type MetricsCtx } from '../issues/sessions'
+import { getGroupConfig } from '../group/config'
 import { feedbackItems, type FeedbackItem } from '../kpi/data'
 import { getRules, type TechRules } from '../kpi/rules'
 import { difficultyWeight, issueBreakdown, threadClosure } from '../kpi/calc-tech'
@@ -22,6 +23,9 @@ interface IssueRow {
   override_handler: string | null; override_status: string | null; difficulty: number | null; mark_by: string | null
   handed_from: string; handover: string; upstream: number; difficulty_ai: number; feedback: unknown
   override_handed_from: string | null; override_handover: string | null; override_upstream: number | null; override_ignored: number | null
+  confidence: number | string | null
+  /** 主管复核（wg_issue_corrections）：有 corr_at = 复核过；handler / status 为 NULL = 没改 */
+  corr_handler: string | null; corr_status: string | null; corr_reason: string | null; corr_by: string | null; corr_at: number | null
 }
 
 const json = <T>(v: unknown, d: T): T => (v == null ? d : typeof v === 'string' ? (JSON.parse(v) as T) : (v as T))
@@ -58,8 +62,11 @@ async function memberIndex(dept: Department): Promise<Map<number, { name: string
   return new Map(rows.map((r) => [Number(r.sys_user_id), { name: r.nickname, counted: !!r.participate && !!r.active }]))
 }
 
-interface Ctx { staff: Awaited<ReturnType<typeof staffIndex>>; members: Awaited<ReturnType<typeof memberIndex>> }
-const loadCtx = async (dept: Department): Promise<Ctx> => ({ staff: await staffIndex(dept), members: await memberIndex(dept) })
+/** threshold = 复核门槛：AI 置信度低于它、主管还没复核的问题算「待复核」 */
+interface Ctx { staff: Awaited<ReturnType<typeof staffIndex>>; members: Awaited<ReturnType<typeof memberIndex>>; threshold: number }
+const loadCtx = async (dept: Department): Promise<Ctx> => ({ staff: await staffIndex(dept), members: await memberIndex(dept), threshold: (await getGroupConfig(dept)).reviewThreshold })
+/** 主管能改成的状态（AI 判的这四种） */
+const CORR_STATUS = ['resolved', 'unresolved', 'ticketed', 'unknown']
 /** 本部门的人（企微 user_id 挂到了本部门成员上）：没人回复的问题，按问题里被 @ 的这些人算 */
 const inDept = (c: Ctx) => (userId: string): boolean => { const st = c.staff.get(userId); return !!st && c.members.has(st.sysUserId) }
 const noAiHandler = (r: IssueRow): boolean => !r.handler_user_id
@@ -121,14 +128,25 @@ function view(r: IssueRow, c: Ctx, e: EffIssue, mt?: IssueMetrics): Record<strin
     handover: e.handover,
     upstream: e.upstream,
     feedbackCount: fb.length,
+    /** AI 置信度 0~1（提示词 issue-v9 以前分析的没有，是 null） */
+    confidence: r.confidence == null ? null : Number(r.confidence),
+    /** 待复核：置信度低于门槛、主管还没复核 */
+    needsReview: r.confidence != null && Number(r.confidence) < c.threshold && !r.corr_at,
+    /** 主管复核：谁、什么时候、理由，改了处理人 / 状态没有（没复核过是 null） */
+    correction: r.corr_at ? {
+      by: r.corr_by || '', at: Number(r.corr_at), reason: r.corr_reason || '',
+      handlerChanged: e.handlerCorrected, statusChanged: e.statusCorrected
+    } : null
   }
 }
 
 const SELECT = `
   SELECT i.*, k.boundary_ok, k.handler_ok, k.status_ok, k.note, k.override_handler, k.override_status, k.difficulty, k.updated_by mark_by,
-         k.override_handed_from, k.override_handover, k.override_upstream, k.override_ignored
+         k.override_handed_from, k.override_handover, k.override_upstream, k.override_ignored,
+         c.handler corr_handler, c.status corr_status, c.reason corr_reason, c.updated_by corr_by, c.updated_at corr_at
   FROM wg_issues i
-  LEFT JOIN wg_issue_marks k ON k.department_id = i.department_id AND k.room_id = i.room_id AND k.anchor_msg_id = i.anchor_msg_id`
+  LEFT JOIN wg_issue_marks k ON k.department_id = i.department_id AND k.room_id = i.room_id AND k.anchor_msg_id = i.anchor_msg_id
+  LEFT JOIN wg_issue_corrections c ON c.department_id = i.department_id AND c.room_id = i.room_id AND c.anchor_msg_id = i.anchor_msg_id`
 
 /** 机器人存消息时把「@某某」从正文里去掉了（只存在 at_list 里），显示时补回到前面；只 @ 人的消息正文是空的 */
 function withAts(content: string, atList: unknown): string {
@@ -147,6 +165,20 @@ function feedbackView(f: FeedbackItem, c: Ctx): Record<string, unknown> & { msgI
     targetUserId: f.target, targetName: t?.nick || f.target || '—', targetCounted: !!t?.counted,
     decision: f.decision, by: f.by, counted: f.counted
   }
+}
+
+/** 这个问题的复核记录（新的在前）：谁、什么时候、处理人 / 状态从什么改成什么、理由 */
+async function correctionLogs(deptId: number, r: IssueRow, c: Ctx): Promise<Array<Record<string, unknown>>> {
+  const rows = await query<{ action: string; before_handler: string | null; before_status: string | null; after_handler: string | null; after_status: string | null; reason: string; created_by: string; created_at: number }>(
+    `SELECT action, before_handler, before_status, after_handler, after_status, reason, created_by, created_at FROM wg_issue_correction_logs
+     WHERE department_id = ? AND room_id = ? AND anchor_msg_id = ? ORDER BY id DESC LIMIT 100`,
+    [deptId, r.room_id, r.anchor_msg_id]
+  )
+  const nick = (u: string | null): string => (u == null ? '' : u ? c.staff.get(u)?.nick || u : '没人处理')
+  return rows.map((x) => ({
+    action: x.action, beforeHandler: nick(x.before_handler), beforeStatus: x.before_status || '', afterHandler: nick(x.after_handler), afterStatus: x.after_status || '',
+    reason: x.reason, by: x.created_by, at: Number(x.created_at)
+  }))
 }
 
 /** 这个问题的改分记录（新的在前） */
@@ -242,6 +274,11 @@ export async function issueRoutes(app: FastifyInstance): Promise<void> {
     else if (q.handler === 'at') list = list.filter((x) => x.atAssigned)
     else if (q.handler) list = list.filter((x) => String(x.ownerSysUserId) === q.handler || String(x.handedFromSysUserId) === q.handler)
     if (q.status && STATUS.includes(q.status)) list = list.filter((x) => x.status === q.status)
+    // 复核：todo 待复核（置信度低于门槛、没复核）/ low 置信度低于门槛的全部 / done 复核过 / changed 主管改过处理人或状态
+    if (q.review === 'todo') list = list.filter((x) => x.needsReview)
+    else if (q.review === 'low') list = list.filter((x) => x.confidence != null && Number(x.confidence) < c.threshold)
+    else if (q.review === 'done') list = list.filter((x) => !!x.correction)
+    else if (q.review === 'changed') list = list.filter((x) => { const k = x.correction as { handlerChanged: boolean; statusChanged: boolean } | null; return !!k && (k.handlerChanged || k.statusChanged) })
     const kw = (q.keyword || '').trim()
     if (kw) list = list.filter((x) => `${x.summary} ${x.roomName} ${x.evidence}`.includes(kw))
     const page = Math.max(1, Number(q.page) || 1)
@@ -259,7 +296,14 @@ export async function issueRoutes(app: FastifyInstance): Promise<void> {
       data: {
         total: list.length,
         list: list.slice((page - 1) * pageSize, page * pageSize),
-        counts: { all: all.length, others, nobody, atAssigned: all.filter((x) => x.atAssigned).length },
+        counts: {
+          all: all.length, others, nobody, atAssigned: all.filter((x) => x.atAssigned).length,
+          reviewTodo: all.filter((x) => x.needsReview).length,
+          lowConfidence: all.filter((x) => x.confidence != null && Number(x.confidence) < c.threshold).length,
+          noConfidence: all.filter((x) => x.confidence == null).length,
+          corrected: all.filter((x) => { const k = x.correction as { handlerChanged: boolean; statusChanged: boolean } | null; return !!k && (k.handlerChanged || k.statusChanged) }).length
+        },
+        reviewThreshold: c.threshold,
         // AI 判断计入的投诉 / 抱怨 / 表扬（针对本部门参与考核的人的）
         feedbackCounted: (await feedbackItems(dept.id)).filter((f) => f.counted && f.day >= from && f.day <= to && !!c.staff.get(f.target)?.counted).length,
         summary,
@@ -331,9 +375,75 @@ export async function issueRoutes(app: FastifyInstance): Promise<void> {
         })),
         feedback: fbs,
         handlerOptions: options,
-        scoreLogs: await scoreLogs(dept.id, r)
+        scoreLogs: await scoreLogs(dept.id, r),
+        correctionLogs: await correctionLogs(dept.id, r, c),
+        reviewThreshold: c.threshold
       }
     }
+  })
+
+  /**
+   * 主管复核一个群问题（工单 TK-20261204-0027 验收第 5 条，2026-12-09 起推翻「完全以 AI 为准」）：
+   * - action = confirm：AI 判得对（记为复核过，不改）
+   * - action = save：改处理人（userId；'' = 没人处理；不传 / null = 按 AI 的）和 / 或状态（不传 / null = 按 AI 的），改了要写理由
+   * - action = clear：恢复 AI 判断（删掉复核记录，置信度低的回到待复核）
+   * 按问题第一条消息存，重新分析后也找得回；每次都留痕、写审计日志；改完马上把会话记录 / 绩效第二项的数据对一遍。
+   */
+  app.put('/api/issues/:id/correct', async (req) => {
+    const dept = await groupDept(req)
+    const id = Number((req.params as { id: string }).id)
+    const b = (req.body || {}) as { action?: string; handler?: string | null; status?: string | null; reason?: string }
+    const action = String(b.action || '')
+    if (!['confirm', 'save', 'clear'].includes(action)) throw new HttpError(400, '参数不对')
+    const [r] = await query<IssueRow>(`${SELECT} WHERE i.department_id = ? AND i.id = ?`, [dept.id, id])
+    if (!r) throw new HttpError(404, '问题不存在')
+    const c = await loadCtx(dept)
+    // 现在的处理人 / 状态（留痕用）
+    const msgs = await query<{ at_list: unknown; send_time: number }>('SELECT at_list, send_time FROM wg_messages WHERE msg_id IN (?)', [json<string[]>(r.message_ids, []).concat('-')])
+    const before = effective(r, noAiHandler(r) ? firstAt(msgs, inDept(c)) : '')
+    const reason = String(b.reason || '').trim().slice(0, 500)
+    let handler: string | null = null
+    let status: string | null = null
+    if (action === 'save') {
+      if (b.handler !== null && b.handler !== undefined) {
+        handler = String(b.handler).trim()
+        if (handler && !c.staff.has(handler)) throw new HttpError(400, '处理人要从员工名单里选')
+        // 和 AI 判的一样就当没改
+        if (handler === r.handler_user_id) handler = null
+      }
+      if (b.status !== null && b.status !== undefined && b.status !== '') {
+        status = String(b.status)
+        if (!CORR_STATUS.includes(status)) throw new HttpError(400, '状态不对')
+        if (status === r.status) status = null
+      }
+      if ((handler !== null || status !== null) && reason.length < 2) throw new HttpError(400, '改处理人 / 状态要写理由')
+    }
+    const t = now()
+    const by = req.user!.username
+    if (action === 'clear') {
+      await execute('DELETE FROM wg_issue_corrections WHERE department_id = ? AND room_id = ? AND anchor_msg_id = ?', [dept.id, r.room_id, r.anchor_msg_id])
+    } else {
+      await execute(
+        `INSERT INTO wg_issue_corrections (department_id, room_id, anchor_msg_id, handler, status, reason, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE handler = VALUES(handler), status = VALUES(status), reason = VALUES(reason), updated_by = VALUES(updated_by), updated_at = VALUES(updated_at)`,
+        [dept.id, r.room_id, r.anchor_msg_id, handler, status, reason, by, t]
+      )
+    }
+    const afterHandler = action === 'clear' ? r.handler_user_id : handler ?? r.handler_user_id
+    const afterStatus = action === 'clear' ? r.status : status ?? r.status
+    const logAction = action === 'save' && handler === null && status === null ? 'confirm' : action
+    await execute(
+      `INSERT INTO wg_issue_correction_logs (department_id, room_id, anchor_msg_id, issue_id, action, before_handler, before_status, after_handler, after_status, reason, created_by, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [dept.id, r.room_id, r.anchor_msg_id, r.id, logAction, before.handler, before.status, afterHandler, afterStatus, reason, by, t]
+    )
+    const nick = (u: string): string => (u ? c.staff.get(u)?.nick || u : '没人处理')
+    await audit(req, `issue_correct_${logAction}`, `issue:${r.id}`, {
+      handler: `${nick(before.handler)} → ${nick(afterHandler)}`, status: `${before.status} → ${afterStatus}`, reason
+    }, dept.id)
+    // 会话记录、绩效第二项用的数据马上对一遍
+    await refreshIssueSessions(dept).catch((e) => console.error('[issues] 群问题写进会话记录失败', e))
+    return { success: true }
   })
 
   /**

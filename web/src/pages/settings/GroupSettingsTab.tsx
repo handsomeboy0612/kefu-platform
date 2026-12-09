@@ -5,7 +5,7 @@ import { api } from '../../api'
 import { useAuth } from '../../auth'
 import { fmtTime } from '../../utils'
 
-interface GroupConfig { roomFilterMode: 'keyword' | 'manual'; roomKeyword: string; excludeKeywords: string[]; selectedRooms: string[]; gapMin: number; resolvedRules: string[]; unresolvedRules: string[] }
+interface GroupConfig { roomFilterMode: 'keyword' | 'manual'; roomKeyword: string; excludeKeywords: string[]; selectedRooms: string[]; gapMin: number; resolvedRules: string[]; unresolvedRules: string[]; reviewThreshold?: number }
 interface Run {
   id: number; trigger: string; triggeredBy: string; rangeBegin: number; rangeEnd: number; status: string
   startedAt: number; finishedAt: number; error: string | null
@@ -184,7 +184,43 @@ const ConfigTab: React.FC<{ deptCode: string; config: GroupConfig; onSaved: () =
 const pad2 = (n: number): string => String(n).padStart(2, '0')
 const ymdOf = (d: Date): string => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
 
-/** 是否解决的标准：AI 判断「已解决 / 未解决」按这里的条目来，一行一条；结果完全以 AI 为准，要调整就改这里的标准 */
+/** 复核门槛：AI 置信度低于它的群问题进「待复核」 */
+const ThresholdPanel: React.FC<{ deptCode: string; config: GroupConfig; onSaved: () => void }> = ({ deptCode, config, onSaved }) => {
+  const cur = Math.round((config.reviewThreshold ?? 0.7) * 100)
+  const [v, setV] = useState(cur)
+  const [saving, setSaving] = useState(false)
+  useEffect(() => setV(cur), [cur])
+  const save = async (): Promise<void> => {
+    setSaving(true)
+    try {
+      await api('/api/group/config', { method: 'PUT', body: { ...config, reviewThreshold: v / 100 }, query: { dept: deptCode } })
+      Toast.success('已保存，马上按新门槛算待复核')
+      onSaved()
+    } catch (e) {
+      Toast.error((e as Error).message)
+    } finally {
+      setSaving(false)
+    }
+  }
+  return (
+    <div className="panel">
+      <div className="panel-title">主管复核</div>
+      <div className="panel-desc">
+        AI 整理每个群问题时会给一个置信度（对消息分组、处理人、是否解决有多大把握）。低于下面这个门槛的进「群问题 → 复核：待复核」，主管看完聊天记录：AI 判得对就点「AI 判得对」，不对就改处理人 / 状态并写理由，改的马上算进绩效第二项。
+        改门槛不用重新分析。12-09 以前分析的群问题没有置信度，重新分析后才有。
+      </div>
+      <div className="manual-row">
+        <div className="manual-label"><b>置信度低于多少进待复核</b><em>默认 70%</em></div>
+        <div className="manual-ctl" style={{ display: 'flex', gap: 8 }}>
+          <InputNumber min={10} max={100} step={5} value={v} onChange={(x) => setV(Number(x) || 70)} suffix="%" style={{ width: 120 }} />
+          <Button theme="solid" loading={saving} disabled={v === cur} onClick={() => void save()}>保存</Button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** 是否解决的标准：AI 判断「已解决 / 未解决」按这里的条目来，一行一条；下面是复核门槛（AI 置信度低于它的群问题进待复核，主管可以改处理人和状态） */
 const RulesTab: React.FC<{ deptCode: string; config: GroupConfig; defaults: { resolved: string[]; unresolved: string[] }; onSaved: () => void }> = ({ deptCode, config, defaults, onSaved }) => {
   const toText = (xs: string[] | undefined, d: string[]): string => (xs && xs.length ? xs : d).join('\n')
   const [res, setRes] = useState(toText(config.resolvedRules, defaults.resolved))
@@ -231,7 +267,7 @@ const RulesTab: React.FC<{ deptCode: string; config: GroupConfig; defaults: { re
         <div className="panel-desc">
           AI 判断每个群问题「已解决 / 未解决」就按下面的条目来（原样写进给 AI 的说明里），一行一条，满足任意一条就判成那个状态；都对不上的判「判断不了」。
           写清楚什么话、什么情况算，可以举例子，比如「员工说『我们这边优化一下』算已解决」。
-          改了之后，新分析的群问题按新标准判；以前的要点「按新标准重新分析」才会重判（会调 AI、花 token）。群问题的结果完全以 AI 为准，觉得哪类判错了，就改这里的标准再重新分析。
+          改了之后，新分析的群问题按新标准判；以前的要点「按新标准重新分析」才会重判（会调 AI、花 token）。哪一类经常判错，就改这里的标准再重新分析；个别问题判错了，在「群问题」里打开那个问题，用「主管复核」改处理人和状态。
         </div>
         <div className="rule-row" style={{ alignItems: 'flex-start' }}><span>算已解决<em>满足任意一条就判已解决</em></span></div>
         <TextArea value={res} onChange={setRes} autosize={{ minRows: 5, maxRows: 14 }} />
@@ -247,6 +283,7 @@ const RulesTab: React.FC<{ deptCode: string; config: GroupConfig; defaults: { re
           <span className="footnote" style={{ marginLeft: 'auto' }}>{isDefault ? '现在用的是默认标准' : '现在用的是本部门改过的标准'}</span>
         </div>
       </div>
+      <ThresholdPanel deptCode={deptCode} config={config} onSaved={onSaved} />
       <Modal title="按新标准重新分析" visible={reOpen} onCancel={() => setReOpen(false)} onOk={() => void reanalyze()} okText="开始" confirmLoading={starting}>
         <div className="stack" style={{ gap: 12, paddingBottom: 8 }}>
           <div className="notice" style={{ marginTop: 0 }}>

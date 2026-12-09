@@ -18,7 +18,14 @@ interface Issue {
   ignoredOff: boolean; ignored1h: number; ignored2h: number
   difficultyAi: number; difficultyMarked: boolean; difficultyText: string
   handedFromUserId: string; handedFromName: string; handover: '' | 'full' | 'part' | 'none'; upstream: boolean; feedbackCount: number
+  /** AI 判的处理人 / 状态（主管复核改过时和上面不一样） */
+  aiHandlerName: string; aiStatus: string
+  /** AI 置信度 0~1；提示词 issue-v9 以前分析的是 null */
+  confidence: number | null
+  needsReview: boolean
+  correction: { by: string; at: number; reason: string; handlerChanged: boolean; statusChanged: boolean } | null
 }
+interface CorrLog { action: string; beforeHandler: string; beforeStatus: string; afterHandler: string; afterStatus: string; reason: string; by: string; at: number }
 /** AI 标出的客户反馈（投诉 / 抱怨 / 表扬） */
 export interface Fb {
   msgId: string; issueId: number; roomName: string; day: string; at: number; quote: string; reason: string
@@ -27,7 +34,9 @@ export interface Fb {
 }
 interface Person { name: string; sysUserId: number; issues: number; weighted: number; resolved: number; unresolved: number; handed: number; handedOut: number; unknown: number; closureRate: number | null; avgFirstSec: number | null; avgResolveSec: number | null }
 interface ListResp {
-  total: number; list: Issue[]; counts: { all: number; others: number; nobody: number; atAssigned: number }; summary: Person[]
+  total: number; list: Issue[]; summary: Person[]
+  counts: { all: number; others: number; nobody: number; atAssigned: number; reviewTodo: number; lowConfidence: number; noConfidence: number; corrected: number }
+  reviewThreshold: number
   feedbackCounted: number
   analysis: { progress: { rooms: number; roomsDone: number; calls: number; failed: number } | null; ok: number; failed: number; tokens: number; lastAt: number; failures: Array<{ room_id: string; day: string; error: string }> }
   handlers: Array<{ sysUserId: number; name: string }>
@@ -38,6 +47,9 @@ interface Detail {
   messages: Array<{ id: string; senderType: string; senderName: string; content: string; sendTime: number; isResolved: boolean; feedbackKind: string; quote?: string }>
   feedback: Fb[]
   scoreLogs?: ScoreLog[]
+  correctionLogs?: CorrLog[]
+  handlerOptions?: Array<{ userId: string; name: string; counted: boolean }>
+  reviewThreshold?: number
 }
 
 const STATUS_TEXT: Record<string, string> = { resolved: '已解决', unresolved: '未解决', ticketed: '已转工单', unknown: '判断不了', handed: '交接完整', handed_part: '交接不完整' }
@@ -215,6 +227,110 @@ export const ScoreParts: React.FC<{ parts: Record<string, number | null> | null 
   </div>
 )
 
+const CORR_STATUS = ['resolved', 'unresolved', 'ticketed', 'unknown']
+const ACTION_TEXT: Record<string, string> = { confirm: '确认 AI 判得对', save: '改了', clear: '恢复 AI 判断' }
+
+/** 置信度小标签：低于门槛标红 */
+export const ConfidencePill: React.FC<{ v: number | null; threshold: number }> = ({ v, threshold }) => (
+  v == null
+    ? <Tooltip content="这个问题是加置信度以前分析的，重新分析后才有"><span className="pill-tag muted">—</span></Tooltip>
+    : <span className={`pill-tag ${v < threshold ? 'danger' : 'muted'}`}>{Math.round(v * 100)}%</span>
+)
+
+/**
+ * 主管复核（工单 TK-20261204-0027）：AI 置信度低于门槛的进「待复核」。看完聊天记录：AI 判得对就点「AI 判得对」；
+ * 不对就改处理人 / 状态并写理由。改的按问题第一条消息存，重新分析后也在；马上算进绩效第二项、会话记录。
+ */
+const ReviewCard: React.FC<{ deptCode: string; d: Detail; onDone: () => void }> = ({ deptCode, d, onDone }) => {
+  const i = d.issue
+  const [handler, setHandler] = useState<string>('__ai')
+  const [status, setStatus] = useState<string>('__ai')
+  const [reason, setReason] = useState('')
+  const [saving, setSaving] = useState(false)
+  useEffect(() => {
+    setHandler(i.correction?.handlerChanged ? i.handlerUserId : '__ai')
+    setStatus(i.correction?.statusChanged ? i.status : '__ai')
+    setReason(i.correction?.reason || '')
+  }, [i.id, i.correction, i.handlerUserId, i.status])
+  const threshold = d.reviewThreshold ?? 0.7
+  const send = async (action: 'confirm' | 'save' | 'clear'): Promise<void> => {
+    const changed = handler !== '__ai' || status !== '__ai'
+    if (action === 'save' && changed && reason.trim().length < 2) { Toast.warning('改处理人 / 状态要写理由'); return }
+    setSaving(true)
+    try {
+      await api(`/api/issues/${i.id}/correct`, {
+        method: 'PUT', query: { dept: deptCode },
+        body: { action, handler: handler === '__ai' ? null : handler === '__none' ? '' : handler, status: status === '__ai' ? null : status, reason: reason.trim() }
+      })
+      Toast.success(action === 'clear' ? '已恢复 AI 判断' : action === 'confirm' || !changed ? '已标为复核过' : '已保存，绩效第二项、会话记录已按改后的算')
+      onDone()
+    } catch (err) {
+      Toast.error((err as Error).message)
+    } finally {
+      setSaving(false)
+    }
+  }
+  const opts = [
+    { value: '__ai', label: `按 AI 判的（${i.aiHandlerName || '没人处理'}）` },
+    { value: '__none', label: '没人处理' },
+    ...(d.handlerOptions || []).map((o) => ({ value: o.userId, label: `${o.name}${o.counted ? '' : '（不计入）'}` }))
+  ]
+  const logs = d.correctionLogs || []
+  return (
+    <div className="score-card">
+      <div className="panel-head" style={{ marginBottom: 4 }}>
+        <div className="panel-title" style={{ margin: 0, fontSize: 14 }}>主管复核</div>
+        <span style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+          <span className="kpi-cell-sub">AI 置信度</span><ConfidencePill v={i.confidence} threshold={threshold} />
+          {i.needsReview && <span className="pill-tag warning">待复核</span>}
+          {i.correction && <span className="pill-tag success">已复核 · {i.correction.by}</span>}
+        </span>
+      </div>
+      <div className="kpi-cell-sub" style={{ marginBottom: 8 }}>
+        置信度低于 {Math.round(threshold * 100)}% 的进「待复核」。看完下面的聊天记录：AI 判得对点「AI 判得对」；不对就改处理人 / 状态并写理由，改的马上算进绩效第二项。
+        {i.correction && (i.correction.handlerChanged || i.correction.statusChanged) && <> AI 原判：处理人 {i.aiHandlerName || '没人处理'}、状态 {STATUS_TEXT[i.aiStatus] || i.aiStatus}。</>}
+      </div>
+      <div className="manual-row">
+        <div className="manual-label"><b>处理人</b></div>
+        <div className="manual-ctl"><Select value={handler} onChange={(v) => setHandler(String(v))} optionList={opts} filter style={{ width: 260 }} /></div>
+      </div>
+      <div className="manual-row">
+        <div className="manual-label"><b>状态</b></div>
+        <div className="manual-ctl">
+          <Select value={status} onChange={(v) => setStatus(String(v))} style={{ width: 260 }}
+            optionList={[{ value: '__ai', label: `按 AI 判的（${STATUS_TEXT[i.aiStatus] || i.aiStatus}）` }, ...CORR_STATUS.map((s) => ({ value: s, label: STATUS_TEXT[s] }))]} />
+        </div>
+      </div>
+      <div style={{ padding: '8px 0' }}>
+        <Input placeholder="理由（改了处理人 / 状态必填）" value={reason} onChange={setReason} maxLength={500} />
+      </div>
+      <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+        {i.correction && (
+          <Popconfirm title="恢复 AI 判断？" content="删掉复核结果，处理人和状态回到 AI 判的；置信度低的会回到待复核。记录会保留。" onConfirm={() => void send('clear')}>
+            <Button type="danger" theme="borderless" disabled={saving}>恢复 AI 判断</Button>
+          </Popconfirm>
+        )}
+        <Button loading={saving} onClick={() => void send('confirm')} disabled={handler !== '__ai' || status !== '__ai'}>AI 判得对</Button>
+        <Button theme="solid" loading={saving} onClick={() => void send('save')} disabled={handler === '__ai' && status === '__ai'}>保存修改</Button>
+      </div>
+      {logs.length > 0 && (
+        <div style={{ marginTop: 8 }}>
+          <div className="manual-title">复核记录</div>
+          {logs.map((l, k) => (
+            <div key={k} className="kpi-cell-sub" style={{ padding: '2px 0' }}>
+              {fmtTime(l.at).slice(5, 16)} · {l.by} · {ACTION_TEXT[l.action] || l.action}
+              {l.action !== 'confirm' && (l.beforeHandler !== l.afterHandler || l.beforeStatus !== l.afterStatus)
+                ? `：${l.beforeHandler !== l.afterHandler ? `处理人 ${l.beforeHandler} → ${l.afterHandler}` : ''}${l.beforeHandler !== l.afterHandler && l.beforeStatus !== l.afterStatus ? '，' : ''}${l.beforeStatus !== l.afterStatus ? `状态 ${STATUS_TEXT[l.beforeStatus] || l.beforeStatus} → ${STATUS_TEXT[l.afterStatus] || l.afterStatus}` : ''}`
+                : ''}
+              {l.reason ? ` · ${l.reason}` : ''}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
 /** 群问题详情：AI 的判断、评分明细（主管可以逐项改分）、客户反馈、聊天记录 */
 export const IssueDrawer: React.FC<{ deptCode: string; id: number | null; onClose: () => void; onChanged?: () => void }> = ({ deptCode, id, onClose, onChanged }) => {
   const [d, setD] = useState<Detail | null>(null)
@@ -235,8 +351,8 @@ export const IssueDrawer: React.FC<{ deptCode: string; id: number | null; onClos
           <div className="score-card">
             <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--app-blue)' }}>{i.summary}</div>
             <div className="detail-grid" style={{ padding: 0, border: 'none' }}>
-              <div><span>处理人</span><b>{i.handlerName || '没人处理'}{i.atAssigned && <em>（我方没人回复，按被 @ 的人算）</em>}{i.handlerName && !i.counted && <em>（不计入）</em>}</b></div>
-              <div><span>状态</span><b><StatusPill s={i.status} /></b></div>
+              <div><span>处理人</span><b>{i.handlerName || '没人处理'}{i.correction?.handlerChanged && <em>（主管改的，AI 判 {i.aiHandlerName || '没人处理'}）</em>}{i.atAssigned && <em>（我方没人回复，按被 @ 的人算）</em>}{i.handlerName && !i.counted && <em>（不计入）</em>}</b></div>
+              <div><span>状态</span><b><StatusPill s={i.status} />{i.correction?.statusChanged && <em>（主管改的，AI 判 {STATUS_TEXT[i.aiStatus] || i.aiStatus}）</em>}</b></div>
               <div><span>首响</span><b>{sec(i.firstReplySec)}</b></div>
               <div><span>平均响应</span><b>{sec(i.avgReplySec)}</b></div>
               <div>
@@ -263,6 +379,7 @@ export const IssueDrawer: React.FC<{ deptCode: string; id: number | null; onClos
               {i.evidence && <div style={{ gridColumn: '1 / -1' }}><span>依据原话</span><b style={{ fontWeight: 400 }}>「{i.evidence}」</b></div>}
             </div>
           </div>
+          <ReviewCard deptCode={deptCode} d={d} onDone={() => { load(); onChanged?.() }} />
           {i.breakdown && <BreakdownCard b={i.breakdown} onEdit={setEditing} />}
           {id && (
             <ItemAdjustModal deptCode={deptCode} issueId={id} item={editing} logs={d.scoreLogs || []}
@@ -300,6 +417,7 @@ const IssuesPage: React.FC = () => {
   const [range, setRange] = useState<[Date, Date]>([new Date(t.getFullYear(), t.getMonth(), 1), t])
   const [handler, setHandler] = useState('')
   const [status, setStatus] = useState('')
+  const [review, setReview] = useState('')
   const [keyword, setKeyword] = useState('')
   const [page, setPage] = useState(1)
   const [data, setData] = useState<ListResp | null>(null)
@@ -317,13 +435,13 @@ const IssuesPage: React.FC = () => {
     if (!dept) return
     setLoading(true)
     try {
-      setData(await api<ListResp>('/api/issues', { query: { dept: dept.code, from: ymd(range[0]), to: ymd(range[1]), handler, status, keyword, page } }))
+      setData(await api<ListResp>('/api/issues', { query: { dept: dept.code, from: ymd(range[0]), to: ymd(range[1]), handler, status, review, keyword, page } }))
     } catch (e) {
       Toast.error((e as Error).message)
     } finally {
       setLoading(false)
     }
-  }, [dept, range, handler, status, keyword, page])
+  }, [dept, range, handler, status, review, keyword, page])
   useEffect(() => { void load() }, [load])
   const loadFb = useCallback(async (): Promise<void> => {
     if (!dept) return
@@ -373,7 +491,18 @@ const IssuesPage: React.FC = () => {
             {r.handedFromName && <div className="kpi-cell-sub">从 {r.handedFromName.replace(/^.*[-－—]/, '')} 接手·{HANDOVER_TEXT[r.handover] || ''}</div>}</span>
         : <span className="form-hint" style={{ margin: 0 }}>没人处理</span>
     },
-    { title: '状态', dataIndex: 'status', width: 110, render: (v: string, r: Issue) => <StatusPill s={v} /> },
+    {
+      title: '状态', dataIndex: 'status', width: 110,
+      render: (v: string, r: Issue) => <div><StatusPill s={v} />{r.correction && (r.correction.handlerChanged || r.correction.statusChanged) && <div className="kpi-cell-sub">主管改过</div>}</div>
+    },
+    {
+      title: '置信度', dataIndex: 'confidence', width: 90,
+      render: (v: number | null, r: Issue) => (
+        <div><ConfidencePill v={v} threshold={data?.reviewThreshold ?? 0.7} />
+          {r.needsReview ? <div className="kpi-cell-sub" style={{ color: '#9C3B26' }}>待复核</div> : r.correction ? <div className="kpi-cell-sub">已复核</div> : null}
+        </div>
+      )
+    },
     { title: '首响', dataIndex: 'firstReplySec', width: 90, render: (v: number | null) => sec(v) },
     { title: '处理时效', dataIndex: 'resolveSec', width: 100, render: (v: number | null) => sec(v) }
   ]
@@ -415,7 +544,7 @@ const IssuesPage: React.FC = () => {
 
       <div className="notice" style={{ marginTop: 0 }}>
         {dept.kpiTemplate === 'tech'
-          ? '技术支持部第二项（对公群）按这里的群问题计分，完全以 AI 的判断为准：处理人、是否解决、难度、交接、依赖上游、客户投诉都由 AI 判断，首响、处理时效、晾着客户由程序按消息时间算。'
+          ? '技术支持部第二项（对公群）按这里的群问题计分：处理人、是否解决、难度、交接、依赖上游、客户投诉由 AI 判断，AI 没把握的（置信度低）进「待复核」，主管可以改处理人和状态；首响、处理时效、晾着客户由程序按消息时间算。'
           : `${dept.name}的群问题目前只用来看聊天、了解情况，不计分。处理人、是否解决等由 AI 判断，首响、处理时效由程序按消息时间算；只有在「设置 → 成员」里勾选的人处理的问题才挂到本部门。`}
         AI 判断「是否解决」的标准在「设置 → 对公群 → 是否解决的标准」里改。今天的问题聊天还在继续，可能还会变。
         {!!data?.feedbackCounted && <div style={{ marginTop: 6 }}>AI 判断计入的客户投诉 / 抱怨 / 表扬 {data.feedbackCounted} 条，在下面「客户反馈」里看。</div>}
@@ -434,6 +563,17 @@ const IssuesPage: React.FC = () => {
         <div className="filter-item">
           <span className="form-label">状态</span>
           <Select value={status} style={{ width: 120 }} onChange={(v) => reset(setStatus)(String(v ?? ''))} optionList={[{ value: '', label: '全部' }, ...Object.entries(STATUS_TEXT).map(([value, label]) => ({ value, label }))]} />
+        </div>
+        <div className="filter-item">
+          <span className="form-label">复核</span>
+          <Select value={review} style={{ width: 150 }} onChange={(v) => reset(setReview)(String(v ?? ''))}
+            optionList={[
+              { value: '', label: '全部' },
+              { value: 'todo', label: `待复核${data ? ` ${data.counts.reviewTodo}` : ''}` },
+              { value: 'low', label: '置信度低的全部' },
+              { value: 'done', label: '已复核' },
+              { value: 'changed', label: `主管改过${data ? ` ${data.counts.corrected}` : ''}` }
+            ]} />
         </div>
         <div className="filter-item" style={{ flex: 1, minWidth: 200 }}>
           <span className="form-label">关键词</span>

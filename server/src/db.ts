@@ -445,6 +445,36 @@ const SCHEMA: string[] = [
     PRIMARY KEY (department_id, day)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
+  // 主管复核群问题（2026-12-09 起，推翻 12-02「完全以 AI 为准」）：按问题第一条消息对应，重新分析后也找得回；
+  // 有这一行 = 复核过；handler / status 为 NULL = 没改（按 AI 的），handler = '' = 改成没人处理
+  `CREATE TABLE IF NOT EXISTS wg_issue_corrections (
+    department_id  INT UNSIGNED NOT NULL,
+    room_id        VARCHAR(128) NOT NULL,
+    anchor_msg_id  VARCHAR(128) NOT NULL,
+    handler        VARCHAR(128) NULL,
+    status         VARCHAR(12)  NULL,
+    reason         VARCHAR(500) NOT NULL DEFAULT '',
+    updated_by     VARCHAR(64)  NOT NULL DEFAULT '',
+    updated_at     BIGINT       NOT NULL,
+    PRIMARY KEY (department_id, room_id, anchor_msg_id)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  `CREATE TABLE IF NOT EXISTS wg_issue_correction_logs (
+    id             BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    department_id  INT UNSIGNED NOT NULL,
+    room_id        VARCHAR(128) NOT NULL,
+    anchor_msg_id  VARCHAR(128) NOT NULL,
+    issue_id       BIGINT       NOT NULL,
+    action         VARCHAR(8)   NOT NULL,            -- confirm AI 判得对 / save 改了 / clear 恢复 AI 判断（回到待复核）
+    before_handler VARCHAR(128) NULL,
+    before_status  VARCHAR(12)  NULL,
+    after_handler  VARCHAR(128) NULL,
+    after_status   VARCHAR(12)  NULL,
+    reason         VARCHAR(500) NOT NULL DEFAULT '',
+    created_by     VARCHAR(64)  NOT NULL DEFAULT '',
+    created_at     BIGINT       NOT NULL,
+    KEY idx_issue (department_id, room_id, anchor_msg_id)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
   // 群问题切分抽查：一次随机抽一批问题，逐个标「切分对 / 不对」，算准确率
   `CREATE TABLE IF NOT EXISTS wg_issue_samples (
     id             BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
@@ -487,6 +517,8 @@ export async function ensureSchema(): Promise<void> {
     `UPDATE wg_messages SET quote_kind = IF(content LIKE '这是一条引用/回复消息%', 'zh', 'en')
      WHERE quote_kind = '' AND (content LIKE '这是一条引用/回复消息%' OR content LIKE 'This is a quote/reply%')`
   )
+  // AI 给的置信度（0~1，提示词 issue-v9 起有；以前分析的是 NULL）
+  await addColumn('wg_issues', 'confidence', 'confidence DECIMAL(3,2) NULL AFTER status')
   // AI 输出的程序校验结果：第一次漏分 / 编号不对几条、重试后怎样、程序补齐几条（工单 TK-20261204-0027 验收第 3 条）
   await addColumn('wg_issue_runs', 'check_info', 'check_info JSON NULL AFTER attempts')
   // 部门有没有在线客服（SaleSmartly）：0 = 只有对公群（渠道事业部），成员由管理员勾选企业微信员工，不从 SaleSmartly 拉

@@ -16,6 +16,8 @@ export interface GroupConfig {
   /** AI 判断「已解决 / 未解决」的标准（一条一项）；空 = 用默认的（issues/prompt.ts） */
   resolvedRules: string[]
   unresolvedRules: string[]
+  /** AI 置信度低于这个的群问题进「待复核」（0~1，默认 0.7） */
+  reviewThreshold: number
 }
 
 /** 标准：数组或「一行一条」的文字都行；去空、去掉开头的「-」「1.」，最多 20 条、每条 300 字 */
@@ -28,11 +30,17 @@ export function parseRules(v: unknown): string[] {
  * 群筛选默认值：一个群只归一个部门。渠道合作群（群名带「渠道」：「【云雾API渠道】…」116 个、「CodingRouter[X]云雾-渠道合作-svip」）
  * 归渠道事业部，其他部门默认排除（2026-12-04 起；以前只排除「云雾API渠道」）
  */
-export const GROUP_DEFAULTS: GroupConfig = { roomFilterMode: 'keyword', roomKeyword: '', excludeKeywords: ['渠道'], selectedRooms: [], gapMin: 30, resolvedRules: [], unresolvedRules: [] }
+export const GROUP_DEFAULTS: GroupConfig = { roomFilterMode: 'keyword', roomKeyword: '', excludeKeywords: ['渠道'], selectedRooms: [], gapMin: 30, resolvedRules: [], unresolvedRules: [], reviewThreshold: 0.7 }
 const DEPT_GROUP_DEFAULTS: Record<string, Partial<GroupConfig>> = {
   channel: { roomKeyword: '渠道', excludeKeywords: [] }
 }
 export const groupDefaults = (dept: Department): GroupConfig => ({ ...GROUP_DEFAULTS, ...DEPT_GROUP_DEFAULTS[dept.code] })
+
+/** 复核门槛：0.1~1 之间，两位小数；不对就用默认 0.7 */
+export function parseThreshold(v: unknown): number {
+  const n = Number(v)
+  return Number.isFinite(n) && n >= 0.1 && n <= 1 ? Math.round(n * 100) / 100 : 0.7
+}
 
 /** 排除关键词：数组或「逗号 / 空格分开」的文字都行；去重、去空，最多 20 个 */
 export function parseKeywords(v: unknown): string[] {
@@ -64,7 +72,8 @@ export async function getGroupConfig(dept: Department): Promise<GroupConfig> {
     selectedRooms: Array.isArray(r.selectedRooms) ? r.selectedRooms.map(String) : [],
     gapMin: Number(r.gapMin) >= 5 && Number(r.gapMin) <= 240 ? Math.round(Number(r.gapMin)) : 30,
     resolvedRules: parseRules(r.resolvedRules),
-    unresolvedRules: parseRules(r.unresolvedRules)
+    unresolvedRules: parseRules(r.unresolvedRules),
+    reviewThreshold: parseThreshold(r.reviewThreshold)
   }
 }
 

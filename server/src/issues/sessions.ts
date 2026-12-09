@@ -27,6 +27,8 @@ export interface IssueMarkFields {
   handed_from?: string; handover?: string; upstream?: number; difficulty_ai?: number
   override_handler: string | null; override_status: string | null; difficulty: number | null
   override_handed_from?: string | null; override_handover?: string | null; override_upstream?: number | null; override_ignored?: number | null
+  /** 主管复核改的处理人 / 状态（wg_issue_corrections，2026-12-09 起）；NULL = 没改 */
+  corr_handler?: string | null; corr_status?: string | null
 }
 
 export interface EffIssue {
@@ -45,23 +47,31 @@ export interface EffIssue {
   handedFrom: string
   handover: string
   upstream: boolean
+  /** 主管复核改过处理人 / 状态 */
+  handlerCorrected: boolean
+  statusCorrected: boolean
 }
 
 /**
- * 群问题的处理人 / 状态 / 难度 / 交接 / 依赖上游都按 AI 的判断。问题只算到两种人头上：自己回复处理了的（AI 判的处理人），或者被 @ 了让他看的（商务、主管、客户 @ 了支持部的人）——
+ * 群问题的处理人 / 状态：主管复核改过的按改的（wg_issue_corrections，2026-12-09 起），没改的按 AI 的；难度 / 交接 / 依赖上游按 AI 的。
+ * 问题只算到这几种人头上：主管指定的；自己回复处理了的（AI 判的处理人）；或者被 @ 了让他看的（商务、主管、客户 @ 了支持部的人）——
  * AI 判出我方没人回复、主管也没改的，atOwner = 问题里第一个被 @ 的本部门的人；没人被 @ 就不算任何人。
+ * 2026-12-02 以前主管在 wg_issue_marks 里改的记录不再生效（当时的问题多半已经重新分析过）。
  */
 export function effective(r: IssueMarkFields, atOwner = ''): EffIssue {
-  // 完全以 AI 的判断为准（2026-12-02 起去掉了主管修改；以前改过的记录留在 wg_issue_marks 里，不再生效）
-  const atAssigned = !r.handler_user_id && !!atOwner
-  const handler = atAssigned ? atOwner : r.handler_user_id
+  const handlerCorrected = r.corr_handler !== null && r.corr_handler !== undefined
+  const statusCorrected = !!r.corr_status
+  const atAssigned = !handlerCorrected && !r.handler_user_id && !!atOwner
+  const handler = handlerCorrected ? String(r.corr_handler) : atAssigned ? atOwner : r.handler_user_id
   const ai = Number(r.difficulty_ai) || 1
   const handedFrom = handler ? r.handed_from || '' : ''
   const hoRaw = r.handover || ''
   return {
     handler,
     atAssigned,
-    status: r.status,
+    status: statusCorrected ? String(r.corr_status) : r.status,
+    handlerCorrected,
+    statusCorrected,
     ignoredOff: false,
     difficulty: ai,
     difficultyAi: ai,
@@ -80,9 +90,11 @@ export function firstAt(msgs: Array<{ at_list: unknown; send_time: number }>, ke
   return ''
 }
 
-/** 查群问题时连上主管修改要带的列（表别名 i = wg_issues，k = wg_issue_marks） */
+/** 查群问题时连上主管修改要带的列（表别名 i = wg_issues，k = wg_issue_marks，c = wg_issue_corrections） */
 export const MARK_COLS = `i.handed_from, i.handover, i.upstream, i.difficulty_ai, k.override_handler, k.override_status, k.difficulty,
-  k.override_handed_from, k.override_handover, k.override_upstream, k.override_ignored`
+  k.override_handed_from, k.override_handover, k.override_upstream, k.override_ignored, c.handler corr_handler, c.status corr_status`
+/** 主管复核记录（别名 c），和 MARK_COLS 一起用 */
+export const CORR_JOIN = 'LEFT JOIN wg_issue_corrections c ON c.department_id = i.department_id AND c.room_id = i.room_id AND c.anchor_msg_id = i.anchor_msg_id'
 
 export interface IssueMsg { msg_id: string; sender_id: string; is_staff: number; is_self: number; at_list: unknown; content: string; send_time: number }
 export interface IssueMetrics {
@@ -240,6 +252,7 @@ async function refresh(dept: Department): Promise<{ upserted: number; removed: n
             i.resolved_at, ${MARK_COLS}
      FROM wg_issues i
      LEFT JOIN wg_issue_marks k ON k.department_id = i.department_id AND k.room_id = i.room_id AND k.anchor_msg_id = i.anchor_msg_id
+     ${CORR_JOIN}
      WHERE i.department_id = ?`,
     [dept.id]
   )

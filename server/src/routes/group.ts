@@ -8,7 +8,7 @@ import { getDeptSetting, isSectionConfigured } from '../settings'
 import { deptProjectId } from '../members'
 import { archiveGet, fetchGroupMembers, fetchGroups, type ArchiveHealth } from '../services/archive'
 import { describeFetchError } from '../services/salesmartly'
-import { getGroupConfig, parseKeywords, parseRules, roomCounted, saveGroupConfig, type GroupConfig } from '../group/config'
+import { getGroupConfig, parseKeywords, parseRules, parseThreshold, roomCounted, saveGroupConfig, type GroupConfig } from '../group/config'
 import { DEFAULT_RESOLVED, DEFAULT_UNRESOLVED } from '../issues/prompt'
 import { GroupBusyError, groupProgress, startGroupSync } from '../group/sync'
 import { refreshIssueSessions } from '../issues/sessions'
@@ -82,7 +82,9 @@ export async function groupRoutes(app: FastifyInstance): Promise<void> {
       gapMin,
       // 是否解决的标准：没传就保留原来的（群筛选那页保存时不会动它）
       resolvedRules: 'resolvedRules' in b ? parseRules(b.resolvedRules) : old.resolvedRules,
-      unresolvedRules: 'unresolvedRules' in b ? parseRules(b.unresolvedRules) : old.unresolvedRules
+      unresolvedRules: 'unresolvedRules' in b ? parseRules(b.unresolvedRules) : old.unresolvedRules,
+      // 复核门槛：没传就保留原来的
+      reviewThreshold: 'reviewThreshold' in b ? parseThreshold(b.reviewThreshold) : old.reviewThreshold
     }
     if (c.roomFilterMode === 'manual' && !c.selectedRooms.length) throw new HttpError(400, '手动选群至少要选一个群')
     await saveGroupConfig(dept, c, req.user!.username)

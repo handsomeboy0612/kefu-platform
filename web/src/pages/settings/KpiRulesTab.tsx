@@ -202,7 +202,7 @@ const TECH_SCHEMA: Section[] = [
     ]
   },
   {
-    title: '第二项（对公群技术售后）· 各小项分值', desc: '合计 100。对公群按 AI 整理的客户问题算：一个客户问题算一件，处理人、状态、难度都按 AI 判的。某小项没数据就不计分，按能考核的小项折算。',
+    title: '第二项（对公群技术售后）· 各小项分值', desc: '合计 100。对公群按 AI 整理的客户问题算：一个客户问题算一件，处理人、状态、难度按 AI 判的，主管复核改过的按改的。某小项没数据就不计分，按能考核的小项折算。',
     sum: { paths: ['part2.weights.solved', 'part2.weights.firstResp', 'part2.weights.avgResp', 'part2.weights.timeliness', 'part2.weights.closure', 'part2.weights.satisfaction'], target: 100 },
     fields: [
       { kind: 'num', path: 'part2.weights.solved', label: '解决问题数', unit: '分' },
